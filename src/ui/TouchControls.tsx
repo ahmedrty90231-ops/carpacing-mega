@@ -1,4 +1,4 @@
-import { useRef, useState, type PointerEvent as RPE } from "react";
+import { useEffect, useRef, useState, type PointerEvent as RPE } from "react";
 import { touchInput } from "../game/input";
 import type { Hud, Engine } from "../game/engine";
 
@@ -66,6 +66,55 @@ export function SteeringWheel({ steer, size }: { steer: number; size: string }) 
         HORN
       </button>
       <div className="glass absolute -top-2 left-1/2 -translate-x-1/2 rounded-md px-2 text-[10px] font-semibold tabular-nums">{Math.round(rot)}°</div>
+    </div>
+  );
+}
+
+/** One large ◀ / ▶ button. Every finger is tracked on its own, so both work together with the pedals. */
+function Arrow({ side, size }: { side: "arrowLeft" | "arrowRight"; size: string }) {
+  const fingers = useRef(new Set<number>());
+  const [down, setDown] = useState(false);
+  const sync = () => {
+    touchInput[side] = fingers.current.size > 0;
+    setDown(fingers.current.size > 0);
+  };
+  const release = (e: RPE<HTMLButtonElement>) => {
+    if (fingers.current.delete(e.pointerId)) sync();
+  };
+  useEffect(
+    () => () => {
+      touchInput[side] = false;
+    },
+    [side],
+  );
+  return (
+    <button
+      aria-label={side === "arrowLeft" ? "Руль влево" : "Руль вправо"}
+      className={`pointer-events-auto flex touch-none select-none items-center justify-center rounded-2xl border border-black/50 bg-gradient-to-b text-white shadow-xl ${down ? "from-neutral-800 to-neutral-900" : "from-neutral-500 to-neutral-800"}`}
+      style={{ width: size, height: size, fontSize: `calc(${size} * 0.45)`, WebkitTouchCallout: "none" }}
+      onPointerDown={(e) => {
+        e.preventDefault();
+        e.currentTarget.setPointerCapture(e.pointerId);
+        fingers.current.add(e.pointerId);
+        sync();
+      }}
+      onPointerUp={release}
+      onPointerCancel={release}
+      onLostPointerCapture={release}
+      onContextMenu={(e) => e.preventDefault()}
+    >
+      {side === "arrowLeft" ? "◀" : "▶"}
+    </button>
+  );
+}
+
+/** "Arrows" steering scheme; occupies the place of the wheel. */
+export function ArrowPad({ size }: { size: string }) {
+  const button = `max(68px, calc(${size} * 0.58))`;
+  return (
+    <div className="flex items-end gap-3" style={{ height: size }}>
+      <Arrow side="arrowLeft" size={button} />
+      <Arrow side="arrowRight" size={button} />
     </div>
   );
 }

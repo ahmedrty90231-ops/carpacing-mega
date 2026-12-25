@@ -3,7 +3,8 @@
 Нужен Node.js 22.12+. Все команды выполняются из корня проекта, если не сказано иное.
 
 > Модель Ferrari/GT Concept, HDR-окружение и Draco-декодер загружаются из интернета
-> (GitHub, gstatic). Нативным сборкам нужен интернет; Priora, M5 и CLS 63 встроены в код.
+> (GitHub, gstatic). Нативным сборкам нужен интернет; Priora, M5 и CLS 63 лежат в `public/models`
+> (копируются в `dist/models`); если файл не загрузился, строится упрощённый кузов.
 
 ## Веб (Vercel)
 
@@ -13,14 +14,12 @@ npm run build        # результат: dist/index.html
 ```
 Vercel: Framework `Vite`, Build Command `npm run build`, Output Directory `dist`.
 
-## Свой PeerJS-сервер (необязательно)
+## Мультиплеер
 
-```bash
-cp .env.example .env               # раскомментируйте VITE_PEER_*
-npx peer --port 9000 --path /      # пример локального сервера
-```
-Переменные подставляются во время сборки, после изменения пересоберите проект.
-Для HTTPS-сайта и нативных приложений сервер должен работать по WSS (`VITE_PEER_SECURE=true`).
+Сигналинг идёт через публичные MQTT-брокеры по WSS (EMQX, HiveMQ, Mosquitto), данные — по
+WebRTC DataChannel. Если канал не открылся за 6 с, координаты и чат идут через MQTT.
+Свой TURN-сервер (необязательно): скопируйте `.env.example` в `.env`, заполните
+`VITE_TURN_URL`, `VITE_TURN_USER`, `VITE_TURN_PASS` и пересоберите проект.
 
 ## Android (APK)
 

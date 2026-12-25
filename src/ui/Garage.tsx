@@ -1,11 +1,11 @@
 import { CAR_LIST } from "../game/cars";
-import { selectCar, setSettings, type Settings } from "../game/settings";
+import { DEFAULT_PAINT, selectCar, setSettings, type Settings } from "../game/settings";
 import { Label, Segmented, Slider } from "./controls";
 
-const PAINTS = ["#a3121a", "#d9a50b", "#f0efea", "#141518", "#8d9197", "#173a6b", "#0e4a36", "#6a1f3a", "#b9621c", "#4b5563"];
+const PAINTS = [...Object.values(DEFAULT_PAINT), "#d9a50b", "#f0efea", "#141518", "#8d9197", "#173a6b", "#0e4a36", "#6a1f3a", "#b9621c", "#4b5563"];
 const RIMS = ["#c7cbd1", "#2a2c30", "#8a6d3b", "#f4f4f2", "#6b1d1d"];
 
-function Swatches({ colors, value, onPick }: { colors: string[]; value: string; onPick: (c: string) => void }) {
+function Swatches({ colors, value, onPick, fallback }: { colors: string[]; value: string; onPick: (c: string) => void; fallback?: string }) {
   return (
     <div className="flex flex-wrap items-center gap-1.5">
       {colors.map((c) => (
@@ -17,7 +17,7 @@ function Swatches({ colors, value, onPick }: { colors: string[]; value: string; 
           style={{ background: c, borderColor: "var(--line)", outline: value === c ? "2px solid var(--ink)" : "none", outlineOffset: 2 }}
         />
       ))}
-      <input type="color" value={value} onChange={(e) => onPick(e.target.value)} className="h-8 w-9 cursor-pointer bg-transparent" title="Свой цвет" />
+      <input type="color" value={value || fallback} onChange={(e) => onPick(e.target.value)} className="h-8 w-9 cursor-pointer bg-transparent" title="Свой цвет" />
     </div>
   );
 }
@@ -56,7 +56,10 @@ export default function Garage({ settings, loading, onBack, onDrive }: { setting
           <Label>Кузов</Label>
           <Swatches colors={PAINTS} value={settings.paint} onPick={(paint) => setSettings({ paint })} />
           <Label>Диски</Label>
-          <Swatches colors={RIMS} value={settings.rim} onPick={(rim) => setSettings({ rim })} />
+          <button className={`btn mb-1.5 h-8 w-full text-xs ${settings.rim ? "" : "btn-on"}`} onClick={() => setSettings({ rim: "" })}>
+            Заводские
+          </button>
+          <Swatches colors={RIMS} value={settings.rim} fallback="#c7cbd1" onPick={(rim) => setSettings({ rim })} />
           <Label>Настройка</Label>
           <Slider label="Тонировка" value={settings.tint} min={0} max={0.95} step={0.05} onChange={(tint) => setSettings({ tint })} fmt={(v) => `${Math.round(v * 100)}%`} />
           <Slider label="Угол выворота" value={settings.maxSteer} min={30} max={55} step={1} onChange={(maxSteer) => setSettings({ maxSteer })} fmt={(v) => `${v}°`} />

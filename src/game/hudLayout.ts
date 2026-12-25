@@ -8,11 +8,13 @@ export interface LayoutInput {
   touch: boolean;
   manual: boolean;
   camera: number;
+  /** "arrows" steering instead of the wheel */
+  arrows?: boolean;
 }
 
 const clamp = (v: number, a: number, b: number) => Math.max(a, Math.min(b, v));
 
-export function hudLayout({ width: W, height: H, touch, manual, camera }: LayoutInput) {
+export function hudLayout({ width: W, height: H, touch, manual, camera, arrows }: LayoutInput) {
   const compact = H < 560 || W < 900;
   const cockpit = camera === 1;
   const base = cockpit ? (compact ? Math.min(H * 0.18, W * 0.1) : 115) : compact ? Math.min(H * 0.25, W * 0.13) : 170;
@@ -20,7 +22,7 @@ export function hudLayout({ width: W, height: H, touch, manual, camera }: Layout
   const wheel = touch ? (compact ? Math.min(H * 0.46, W * 0.24) : 240) : 0;
   const column = Math.max(manual ? 124 : 46, touch ? (compact ? Math.min(H * 0.17, 68) : 84) : 0);
   const pedals = touch ? (compact ? 128 : 160) + (manual ? (compact ? 60 : 74) : 0) : 0;
-  const left = touch ? wheel + 14 : 0;
+  const left = touch ? (arrows ? Math.max(68, wheel * 0.58) * 2 + 26 : wheel + 14) : 0;
   const right = column + pedals + 16;
 
   // centred between the wheel and the pedals if it fits, otherwise centred in the free gap

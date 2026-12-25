@@ -8,6 +8,16 @@ export const isCarId = (v: unknown): v is CarId => CAR_IDS.includes(v as CarId);
 export type RoofType = "coupe" | "cabrio";
 export type Transmission = "auto" | "manual";
 export type MapId = "mall" | "drift" | "garage";
+export type ControlScheme = "wheel" | "arrows";
+
+/** Factory body colour of every car. */
+export const DEFAULT_PAINT: Record<CarId, string> = {
+  ferrari: "#b30f17", // Rosso Corsa
+  m5: "#12589f", // Marina Bay Blue
+  priora: "#dfe2e5", // white-silver
+  cls63: "#3b3f45", // graphite
+  concept: "#c3ccd4", // light metallic
+};
 
 export interface Settings {
   theme: "light" | "dark";
@@ -15,12 +25,17 @@ export interface Settings {
   transmission: Transmission;
   drift: boolean;
   touch: boolean;
+  controls: ControlScheme;
   volume: number;
   nickname: string;
   time: TimeOfDay;
   map: MapId;
   car: CarId;
+  /** body colour of the selected car */
   paint: string;
+  /** body colour remembered per car */
+  paints: Partial<Record<CarId, string>>;
+  /** "" keeps the factory wheels of the model */
   rim: string;
   tint: number; // 0..0.9
   maxSteer: number; // degrees
@@ -41,13 +56,15 @@ const DEFAULTS: Settings = {
   transmission: "auto",
   drift: false,
   touch: isTouch,
+  controls: "wheel",
   volume: 0.7,
   nickname: "Водитель",
   time: "day",
   map: "mall",
   car: "ferrari",
-  paint: "#a3121a",
-  rim: "#c7cbd1",
+  paint: DEFAULT_PAINT.ferrari,
+  paints: {},
+  rim: "",
   tint: 0.35,
   maxSteer: 40,
   stiffness: 1,
@@ -64,8 +81,17 @@ function load(): Settings {
   try {
     const raw = localStorage.getItem(KEY);
     if (raw) {
-      const saved = { ...DEFAULTS, ...JSON.parse(raw) };
+      const stored = JSON.parse(raw);
+      const saved: Settings = { ...DEFAULTS, ...stored };
       if (!isCarId(saved.car)) saved.car = DEFAULTS.car;
+      if (saved.controls !== "arrows") saved.controls = "wheel";
+      if (!stored.paints) {
+        // saves from before per-car colours: keep a custom colour, replace the old shared default
+        const custom = stored.paint && stored.paint !== "#a3121a";
+        saved.paint = custom ? stored.paint : DEFAULT_PAINT[saved.car];
+        saved.paints = custom ? { [saved.car]: stored.paint } : {};
+        if (saved.rim === "#c7cbd1") saved.rim = "";
+      }
       return saved;
     }
   } catch {
@@ -81,6 +107,8 @@ export const getSettings = () => current;
 
 export function setSettings(patch: Partial<Settings>) {
   current = { ...current, ...patch };
+  // a colour picked in the garage belongs to the current car only
+  if (patch.paint && !patch.car) current.paints = { ...current.paints, [current.car]: patch.paint };
   try {
     localStorage.setItem(KEY, JSON.stringify(current));
   } catch {
@@ -94,7 +122,7 @@ export function selectCar(car: CarId) {
   if (car === current.car) return;
   const setups = { ...current.setups, [current.car]: { rideHeight: current.rideHeight, camber: current.camber } };
   const next = setups[car] ?? { rideHeight: 0, camber: 1 };
-  setSettings({ car, setups, ...next });
+  setSettings({ car, setups, paint: current.paints[car] ?? DEFAULT_PAINT[car], ...next });
 }
 
 export function subscribeSettings(l: () => void) {

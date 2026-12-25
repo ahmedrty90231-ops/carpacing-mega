@@ -159,7 +159,12 @@ function Multiplayer({ hud, engine, settings, onDrive, invite }: Props) {
       )}
       {error && <div className="mt-2 text-sm font-semibold" style={{ color: "var(--accent)" }}>{error}</div>}
       <p className="mt-3 text-[11px]" style={{ color: "var(--muted)" }}>
-        Прямое соединение WebRTC (PeerJS + STUN). Хост должен держать вкладку открытой.
+        {role && hud.room.transport === "relay"
+          ? "Связь через MQTT-брокер (прямой канал не поднялся)."
+          : role && hud.room.transport === "p2p"
+            ? "Прямое соединение WebRTC."
+            : "WebRTC (STUN), при закрытом NAT — через публичный MQTT-брокер."}{" "}
+        Хост должен держать вкладку открытой. Брокер публичный: не пишите в чат личное.
       </p>
     </div>
   );
@@ -194,7 +199,7 @@ export default function Menu(props: Props) {
         </div>
         {hud.loading < 1 && (
           <div className="mx-4 mt-2 text-[11px]" style={{ color: "var(--muted)" }}>
-            Загрузка 3D-модели с GitHub… {Math.round(hud.loading * 100)}%
+            Загрузка 3D-модели… {Math.round(hud.loading * 100)}%
             <div className="h-1 rounded" style={{ background: "var(--line)" }}>
               <div className="h-1 rounded" style={{ width: `${hud.loading * 100}%`, background: "var(--accent)" }} />
             </div>
@@ -256,6 +261,8 @@ export default function Menu(props: Props) {
               <Segmented value={settings.theme} options={[["light", "Светлая"], ["dark", "Тёмная"]]} onChange={(theme) => setSettings({ theme })} />
               <Label>Сенсорные кнопки</Label>
               <Segmented value={settings.touch ? "1" : "0"} options={[["1", "Показывать"], ["0", "Скрыть"]]} onChange={(v) => setSettings({ touch: v === "1" })} />
+              <Label>Управление (сенсорное)</Label>
+              <Segmented value={settings.controls} options={[["wheel", "Руль 900°"], ["arrows", "Стрелочки"]]} onChange={(controls) => setSettings({ controls, touch: true })} />
               <Slider label="Громкость" value={settings.volume} min={0} max={1} step={0.05} onChange={(volume) => setSettings({ volume })} fmt={(v) => `${Math.round(v * 100)}%`} />
               <Label>Клавиатура</Label>
               <div className="text-xs leading-5" style={{ color: "var(--muted)" }}>

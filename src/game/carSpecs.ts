@@ -14,6 +14,7 @@ export interface SoundProfile {
   intake: number;
   exhaust: number;
   lope: number; // uneven idle burble 0..1
+  sub?: number; // sub-bass layer level 0..1
 }
 
 export interface CarSpec {
@@ -65,14 +66,14 @@ export const CAR_SPECS: Record<CarId, CarSpec> = {
     mass: 1940, inertia: 3650, torque: 750, turbo: true, redline: 7200, idle: 700,
     auto: [5.0, 3.2, 2.14, 1.72, 1.31, 1.0, 0.82, 0.64], manual: [4.11, 2.32, 1.54, 1.18, 1.0, 0.85], reverse: 3.4, final: 3.15,
     frontGrip: 0.38, frontDrift: 0, stiffness: 1.35, muF: 1.3, muR: 1.42, muRDrift: 0.96, driftShape: 1.34, drag: 0.6, brake: 11, dialMax: 8,
-    sound: { cylinders: 8, voices: [0.42, 0.55, 0.42, 0.08], rolloff: 1.75, cutoff: 230, cutoffRpm: 0.2, cutoffThrottle: 1150, resonance: 2.6, intake: 0.35, exhaust: 0.8, lope: 0.22 },
+    sound: { cylinders: 8, voices: [0.42, 0.55, 0.42, 0.08], rolloff: 1.75, cutoff: 230, cutoffRpm: 0.2, cutoffThrottle: 1150, resonance: 2.6, intake: 0.35, exhaust: 0.8, lope: 0.22, sub: 0.85 },
   },
   cls63: {
     name: "Mercedes-AMG CLS 63", note: "V8 Biturbo · 585 л.с.",
     mass: 1870, inertia: 3500, torque: 780, turbo: true, redline: 6600, idle: 650,
     auto: [4.38, 2.86, 1.92, 1.37, 1.0, 0.82, 0.73], manual: [3.9, 2.3, 1.55, 1.16, 0.94, 0.79], reverse: 3.4, final: 2.95,
     frontGrip: 0, frontDrift: 0, stiffness: 1.1, muF: 1.27, muR: 1.52, muRDrift: 0.91, driftShape: 1.3, drag: 0.63, brake: 10.6, dialMax: 8,
-    sound: { cylinders: 8, voices: [0.5, 0.62, 0.34, 0.05], rolloff: 1.45, cutoff: 190, cutoffRpm: 0.17, cutoffThrottle: 950, resonance: 4, intake: 0.28, exhaust: 0.95, lope: 0.42 },
+    sound: { cylinders: 8, voices: [0.5, 0.62, 0.34, 0.05], rolloff: 1.45, cutoff: 190, cutoffRpm: 0.17, cutoffThrottle: 950, resonance: 4, intake: 0.28, exhaust: 0.95, lope: 0.42, sub: 1 },
   },
   concept: {
     name: "GT Concept", note: "Khronos · 11 МБ",

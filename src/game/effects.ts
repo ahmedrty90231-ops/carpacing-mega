@@ -19,6 +19,9 @@ function puffTexture() {
   return new THREE.CanvasTexture(c);
 }
 
+/** seconds a puff stays alive */
+const LIFE = 1.4;
+
 export class Smoke {
   private n: number;
   private pos: Float32Array;
@@ -44,7 +47,7 @@ export class Smoke {
       uniforms: { map: { value: puffTexture() }, scale: { value: 500 }, tint: { value: new THREE.Color(0.82, 0.82, 0.84) } },
       vertexShader: `attribute vec2 data; uniform float scale; varying float vA;
         void main(){ vec4 mv = modelViewMatrix * vec4(position,1.0); vA = data.y * smoothstep(0.6, 3.0, -mv.z);
-          gl_PointSize = min(data.x * scale / max(-mv.z, 0.1), 420.0); gl_Position = projectionMatrix * mv; }`,
+          gl_PointSize = min(data.x * scale / max(-mv.z, 0.1), 210.0); gl_Position = projectionMatrix * mv; }`,
       fragmentShader: `uniform sampler2D map; uniform vec3 tint; varying float vA;
         void main(){ float a = texture2D(map, gl_PointCoord).a * vA; if (a < 0.004) discard; gl_FragColor = vec4(tint, a);
           #include <colorspace_fragment>
@@ -63,29 +66,29 @@ export class Smoke {
   emit(x: number, y: number, z: number, vx: number, vz: number, strength: number) {
     const i = this.head;
     this.head = (this.head + 1) % this.n;
-    this.pos[i * 3] = x + (Math.random() - 0.5) * 0.3;
-    this.pos[i * 3 + 1] = y + 0.15;
-    this.pos[i * 3 + 2] = z + (Math.random() - 0.5) * 0.3;
-    this.vel[i * 3] = vx * 0.18 + (Math.random() - 0.5) * 1.2;
-    this.vel[i * 3 + 1] = 0.35 + Math.random() * 0.7;
-    this.vel[i * 3 + 2] = vz * 0.18 + (Math.random() - 0.5) * 1.2;
+    this.pos[i * 3] = x + (Math.random() - 0.5) * 0.12;
+    this.pos[i * 3 + 1] = y + 0.1;
+    this.pos[i * 3 + 2] = z + (Math.random() - 0.5) * 0.12;
+    this.vel[i * 3] = vx * 0.12 + (Math.random() - 0.5) * 0.7;
+    this.vel[i * 3 + 1] = 0.3 + Math.random() * 0.5;
+    this.vel[i * 3 + 2] = vz * 0.12 + (Math.random() - 0.5) * 0.7;
     this.age[i] = 0;
-    this.data[i * 2 + 1] = strength;
-    this.data[i * 2] = 0.5;
+    this.data[i * 2 + 1] = strength * 0.5;
+    this.data[i * 2] = 0.25;
   }
 
   update(dt: number) {
     for (let i = 0; i < this.n; i++) {
-      if (this.age[i] > 3) {
+      if (this.age[i] > LIFE) {
         this.data[i * 2 + 1] = 0;
         continue;
       }
       this.age[i] += dt;
       for (let k = 0; k < 3; k++) this.pos[i * 3 + k] += this.vel[i * 3 + k] * dt;
-      this.vel[i * 3] *= 1 - dt * 1.1;
-      this.vel[i * 3 + 2] *= 1 - dt * 1.1;
-      this.data[i * 2] += dt * 1.6;
-      this.data[i * 2 + 1] *= 1 - dt * 1.05;
+      this.vel[i * 3] *= 1 - dt * 1.6;
+      this.vel[i * 3 + 2] *= 1 - dt * 1.6;
+      this.data[i * 2] += dt * 0.8;
+      this.data[i * 2 + 1] *= Math.max(0, 1 - dt * 2.4);
     }
     this.geo.attributes.position.needsUpdate = true;
     this.geo.attributes.data.needsUpdate = true;

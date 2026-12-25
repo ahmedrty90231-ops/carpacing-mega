@@ -5,7 +5,7 @@ import { hudLayout } from "../game/hudLayout";
 import { touchInput } from "../game/input";
 import { setSettings, type Settings } from "../game/settings";
 import { Dial } from "./Gauges";
-import { Handbrake, Pedals, Selector, SteeringWheel } from "./TouchControls";
+import { ArrowPad, Handbrake, Pedals, Selector, SteeringWheel } from "./TouchControls";
 
 export function toggleFullscreen() {
   const d = document as Document & { webkitFullscreenElement?: Element };
@@ -173,7 +173,7 @@ export default function Hud({ hud, engine, settings, onMenu }: { hud: HudData; e
   }, [hud.toast?.id]);
 
   const view = useViewport();
-  const layout = hudLayout({ ...view, touch, manual, camera: hud.camera });
+  const layout = hudLayout({ ...view, touch, manual, camera: hud.camera, arrows: settings.controls === "arrows" });
   const dial = `${layout.dial}px`;
   const spec = CAR_SPECS[settings.car];
   const reversing = hud.gear === "R" && hud.camera !== 3;
@@ -199,6 +199,18 @@ export default function Hud({ hud, engine, settings, onMenu }: { hud: HudData; e
             <TopButton title="Режим вождения (G)" on={settings.drift} onClick={() => setSettings({ drift: !settings.drift })}>
               {settings.drift ? "DRIFT" : "GRIP"}
             </TopButton>
+            {touch && (
+              <TopButton
+                title="Способ руления: руль 900° или стрелочки"
+                onClick={() => {
+                  touchInput.steer = 0;
+                  touchInput.steering = false;
+                  setSettings({ controls: settings.controls === "wheel" ? "arrows" : "wheel" });
+                }}
+              >
+                {settings.controls === "wheel" ? "Руль" : "◀▶"}
+              </TopButton>
+            )}
             <TopButton title="Вернуть машину (Backspace)" onClick={() => engine.resetCar()}>↺</TopButton>
           </div>
           <div className="glass flex gap-1 rounded-xl p-1">
@@ -296,7 +308,11 @@ export default function Hud({ hud, engine, settings, onMenu }: { hud: HudData; e
         {/* bottom left: wheel */}
         {touch && (
           <div data-hud="wheel" className="absolute bottom-2 left-3">
-            <SteeringWheel steer={hud.steer} size={compact ? "min(46vh, 24vw)" : "240px"} />
+            {settings.controls === "arrows" ? (
+              <ArrowPad size={compact ? "min(46vh, 24vw)" : "240px"} />
+            ) : (
+              <SteeringWheel steer={hud.steer} size={compact ? "min(46vh, 24vw)" : "240px"} />
+            )}
           </div>
         )}
 

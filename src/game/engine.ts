@@ -52,7 +52,7 @@ export interface Hud {
   mission: MissionState | null;
   toast: { id: number; text: string } | null;
   loading: number; // 0..1, 1 = ready
-  room: { role: "host" | "client" | null; code: string; players: PlayerInfo[]; status: "online" | "reconnecting" };
+  room: { role: "host" | "client" | null; code: string; players: PlayerInfo[]; status: "online" | "reconnecting"; transport: "" | "p2p" | "relay" };
   chat: { id: number; name: string; text: string }[];
   fps: number;
 }
@@ -64,6 +64,8 @@ interface Remote {
   buf: { t: number; s: Snapshot }[];
   cur: Snapshot | null;
   removed: boolean;
+  /** smoothed seconds between two snapshots */
+  interval: number;
 }
 
 const clamp = (v: number, a: number, b: number) => Math.max(a, Math.min(b, v));
@@ -118,6 +120,10 @@ export class Engine {
   private camDist = 7.2;
   private camAvoid = 0;
   private lastDrag = -10;
+  /** seconds driven since the camera was last rotated by hand */
+  private driveSinceDrag = 0;
+  private lastGear = 0;
+  private arrowHeld = 0;
   private pointers = new Map<number, { x: number; y: number }>();
 
   private sensors = new Array(8).fill(999);
@@ -210,6 +216,8 @@ export class Engine {
       onState: (id, s) => {
         const r = this.remotes.get(id);
         if (!r) return;
+        const last = r.buf[r.buf.length - 1];
+        if (last) r.interval += (Math.min(0.4, this.time - last.t) - r.interval) * 0.1;
         r.buf.push({ t: this.time, s });
         if (r.buf.length > 30) r.buf.shift();
       },
@@ -240,8 +248,7 @@ export class Engine {
     this.applySpec();
     const sp = SPAWNS[this.settings.map];
     this.v.place(sp.x, sp.y, sp.z, sp.h);
-    this.camYaw = sp.h;
-    this.userYaw = 2.45;
+    this.recenterCamera();
     void this.loadCar();
     this.raf = requestAnimationFrame(this.loop);
   }
@@ -259,10 +266,8 @@ export class Engine {
     resetInput();
     this.audio.resume();
     if (m === "drive") {
-      this.userYaw = 0;
-      this.userPitch = 0.26;
       this.camDist = 7.2;
-      this.camYaw = this.v.h;
+      this.recenterCamera();
     } else {
       this.userYaw = 2.45;
       this.userPitch = 0.2;
@@ -271,6 +276,17 @@ export class Engine {
       this.v.vx = this.v.vz = this.v.r = 0;
     }
     this.applyViewOffset();
+  }
+
+  /** Put the chase camera straight behind the boot. */
+  private recenterCamera() {
+    this.camYaw = this.v.h;
+    this.userYaw = 0;
+    this.userPitch = 0.26;
+    this.camAvoid = 0;
+    this.driveSinceDrag = 0;
+    // in the menu and garage the showcase rotation starts a few seconds later
+    this.lastDrag = this.time;
   }
 
   setPaused(p: boolean) {
@@ -358,7 +374,7 @@ export class Engine {
       else z += 3.2;
     }
     this.v.place(x, s.y, z, s.h);
-    this.camYaw = s.h;
+    this.recenterCamera();
     this.skids.clear();
   }
 
@@ -379,7 +395,7 @@ export class Engine {
       if (this.world.colliders.some((c) => parts.some((p) => hitTest(p, c)))) continue;
       if (++free < slot) continue;
       this.v.place(x, hy, z, hh);
-      this.camYaw = hh;
+      this.recenterCamera();
       return;
     }
     this.teleport(this.settings.map);
@@ -431,7 +447,7 @@ export class Engine {
     label.scale.set(2.2, 0.46, 1);
     label.visible = false;
     this.scene.add(label);
-    const r: Remote = { info, visual: null, label, buf: [], cur: null, removed: false };
+    const r: Remote = { info, visual: null, label, buf: [], cur: null, removed: false, interval: 0.05 };
     this.remotes.set(info.id, r);
     const look = { paint: info.paint, rim: info.rim, tint: info.tint, roof: info.roof ?? "coupe", antichrome: !!info.antichrome };
     void createCar(isCarId(info.car) ? info.car : "ferrari", look).then((v) => {
@@ -510,8 +526,7 @@ export class Engine {
     g.add(tg);
     const sp = def.spawn;
     this.v.place(sp.x, sp.y, sp.z, sp.h);
-    this.camYaw = sp.h;
-    this.userYaw = 0;
+    this.recenterCamera();
     this.skids.clear();
   }
 
@@ -667,6 +682,7 @@ export class Engine {
       p.x = e.clientX;
       p.y = e.clientY;
       this.lastDrag = this.time;
+      this.driveSinceDrag = 0;
     });
     const up = (e: PointerEvent) => this.pointers.delete(e.pointerId);
     on(canvas, "pointerup", up);
@@ -695,6 +711,7 @@ export class Engine {
     const looks = s.paint !== prev.paint || s.rim !== prev.rim || s.tint !== prev.tint || s.roof !== prev.roof || s.antichrome !== prev.antichrome;
     if (s.car !== prev.car) {
       this.applySpec();
+      this.recenterCamera();
       void this.loadCar();
     } else if (looks) this.car?.setLook(lookOf(s));
     if (s.car !== prev.car || looks || s.nickname !== prev.nickname) {
@@ -813,14 +830,23 @@ export class Engine {
     // releasing with throttle is progressive; dumping it without gas stalls the engine
     this.clutch = approach(this.clutch, clutchTarget, 12, this.throttle > 0.15 ? 1.1 : 3);
 
-    const dir = (k("KeyD", "ArrowRight") ? 1 : 0) - (k("KeyA", "ArrowLeft") ? 1 : 0);
+    const keyDir = (k("KeyD", "ArrowRight") ? 1 : 0) - (k("KeyA", "ArrowLeft") ? 1 : 0);
+    const arrows = this.settings.touch && this.settings.controls === "arrows";
+    const padDir = arrows ? (touchInput.arrowRight ? 1 : 0) - (touchInput.arrowLeft ? 1 : 0) : 0;
+    const dir = keyDir || padDir;
+    this.arrowHeld = padDir ? this.arrowHeld + dt : 0;
     const speed = this.v.speed;
     let target = 0;
     let rate = 1.6 + Math.min(speed, 15) * 0.09;
     if (dir !== 0) {
       target = dir * (this.settings.drift ? 1 : 1 / (1 + Math.max(0, speed - 5) * 0.06));
       rate = this.settings.drift ? 2.6 : 1.35;
+      // the angle builds up gently on a tap and faster the longer an arrow is held
+      if (!keyDir) rate = (this.settings.drift ? 3 : 1.7) * (0.45 + 0.55 * Math.min(1, this.arrowHeld / 0.45));
       if (Math.sign(this.v.steer) !== dir) rate *= 1.8;
+    } else if (arrows) {
+      // released ◀ ▶ buttons: the wheel returns to centre, quicker in drift
+      rate = this.settings.drift ? 4.5 : 2.2;
     } else if (touchInput.steering) {
       target = touchInput.steer;
       rate = 7;
@@ -1059,8 +1085,9 @@ export class Engine {
   }
 
   private updateRemotes() {
-    const renderT = this.time - 0.11;
     this.remotes.forEach((r) => {
+      // render slightly in the past; relayed (slower, jittery) streams need a longer delay
+      const renderT = this.time - clamp(r.interval * 2.2, 0.11, 0.3);
       const buf = r.buf;
       if (!buf.length) return;
       while (buf.length > 2 && buf[1].t <= renderT) buf.shift();
@@ -1097,28 +1124,28 @@ export class Engine {
     });
   }
 
-  private tyreFx(key: string, x: number, y: number, z: number, h: number, slip: number, vx: number, vz: number, drift: boolean) {
+  private tyreFx(key: string, x: number, y: number, z: number, h: number, slip: number, vx: number, vz: number, drift: boolean, track = 0.8) {
     const fx = -Math.sin(h);
     const fz = -Math.cos(h);
     const rx = Math.cos(h);
     const rz = -Math.sin(h);
     for (const side of [-1, 1]) {
-      const wx = x - fx * AXLE_R + rx * side * 0.83;
-      const wz = z - fz * AXLE_R + rz * side * 0.83;
+      // contact patch of the rear tyre, inside its arch
+      const wx = x - fx * AXLE_R + rx * side * track;
+      const wz = z - fz * AXLE_R + rz * side * track;
       this.skids.track(key + side, wx, y, wz, slip > 0.25);
       if (slip > 0.3 && Math.random() < (drift ? 0.95 : 0.3)) {
-        this.smoke.emit(wx, y, wz, vx, vz, slip * (drift ? 0.9 : 0.35));
-        if (drift) this.smoke.emit(wx - fx * 0.45, y + 0.1, wz - fz * 0.45, vx * 0.4, vz * 0.4, slip * 0.7);
+        this.smoke.emit(wx - fx * 0.1, y, wz - fz * 0.1, vx, vz, slip * (drift ? 0.9 : 0.35));
       }
     }
   }
 
   private updateEffects(dt: number) {
     const v = this.v;
-    if (this.mode === "drive") this.tyreFx("me", v.x, v.y, v.z, v.h, v.rearSlip, v.vx, v.vz, this.settings.drift);
+    if (this.mode === "drive") this.tyreFx("me", v.x, v.y, v.z, v.h, v.rearSlip, v.vx, v.vz, this.settings.drift, this.car?.rearTrack);
     this.remotes.forEach((r) => {
       const s = r.cur;
-      if (s) this.tyreFx(r.info.id, s[0], s[1], s[2], s[3], s[9], -Math.sin(s[3]) * s[8], -Math.cos(s[3]) * s[8], s[9] > 0.3);
+      if (s) this.tyreFx(r.info.id, s[0], s[1], s[2], s[3], s[9], -Math.sin(s[3]) * s[8], -Math.cos(s[3]) * s[8], s[9] > 0.3, r.visual?.rearTrack);
     });
     this.smoke.setViewport(this.height * this.renderer.getPixelRatio(), this.settings.time === "night" ? 0.35 : this.settings.time === "evening" ? 0.8 : 1);
     this.smoke.update(dt);
@@ -1137,6 +1164,11 @@ export class Engine {
     const drive = this.mode === "drive" && (!this.paused || !!this.net.role);
     const squeal = drive ? Math.max(v.rearSlip, v.frontSlip * 0.6) : 0;
     this.audio.update(v.rpm, this.throttle, v.engineOn && drive, squeal, this.hornOn(), remote);
+    const gear = this.settings.transmission === "manual" ? v.gear : v.selector === "D" ? v.autoGear : 0;
+    if (gear !== 0) {
+      if (this.lastGear !== 0 && gear !== this.lastGear && drive && v.engineOn) this.audio.shiftPop(0.55 + this.throttle * 0.45);
+      this.lastGear = gear;
+    }
     const blinking = this.left || this.right || this.hazard;
     const phase = this.time % 0.76 < 0.38;
     if (blinking && drive && phase !== this.lastBlink) this.audio.beep(phase ? 2100 : 1600, 0.015, 0.05);
@@ -1159,9 +1191,12 @@ export class Engine {
       let heading = v.h;
       if (this.mode === "drive") {
         if (this.settings.drift && v.speed > 6 && v.forwardSpeed > 0) heading = lerpAngle(v.h, Math.atan2(-v.vx, -v.vz), 0.6);
-        if (this.time - this.lastDrag > 2.5 && v.speed > 2 && !this.pointers.size) {
-          this.userYaw += (Math.round(this.userYaw / (Math.PI * 2)) * Math.PI * 2 - this.userYaw) * Math.min(1, dt * 2);
-          this.userPitch += (0.26 - this.userPitch) * Math.min(1, dt);
+        // after a manual look around, swing back behind the boot after 1.5 s of driving
+        if (this.pointers.size) this.driveSinceDrag = 0;
+        else if (v.speed > 1) this.driveSinceDrag += dt;
+        if (this.driveSinceDrag > 1.5 && v.speed > 1) {
+          this.userYaw += (Math.round(this.userYaw / (Math.PI * 2)) * Math.PI * 2 - this.userYaw) * Math.min(1, dt * 5);
+          this.userPitch += (0.26 - this.userPitch) * Math.min(1, dt * 4);
         }
         this.camYaw = lerpAngle(this.camYaw, heading, Math.min(1, dt * (this.settings.drift ? 3 : 4.5)));
       } else if (this.time - this.lastDrag > 3) this.userYaw += dt * 0.12;
@@ -1311,7 +1346,7 @@ export class Engine {
     const mw = clamp(W * 0.24, 150, 360);
     const sw = clamp(W * 0.17, 110, 260);
     const small = H < 500;
-    const screen = hudLayout({ width: W, height: H, touch: this.settings.touch, manual: this.settings.transmission === "manual", camera: this.camMode }).pip;
+    const screen = hudLayout({ width: W, height: H, touch: this.settings.touch, manual: this.settings.transmission === "manual", camera: this.camMode, arrows: this.settings.controls === "arrows" }).pip;
     const rects = [
       [W / 2, H - (small ? 40 : 56) - (mw * 0.31) / 2, mw, mw * 0.31],
       [12 + sw / 2, H * 0.6, sw, sw * 0.625],
@@ -1381,7 +1416,7 @@ export class Engine {
       mission: this.mission ? { ...this.mission } : null,
       toast: this.toast,
       loading: this.loading,
-      room: { role: this.net.role, code: this.net.code, players: [...this.net.players.values()], status: this.net.status },
+      room: { role: this.net.role, code: this.net.code, players: [...this.net.players.values()], status: this.net.status, transport: this.net.transport },
       chat: this.chat,
       fps: Math.round(this.fps),
     };

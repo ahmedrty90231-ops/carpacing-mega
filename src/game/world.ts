@@ -107,6 +107,38 @@ export function textSprite(text: string, w = 512, h = 128, fg = "#1d232b", bg = 
   return new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, transparent: true, depthWrite: false }));
 }
 
+let beam: THREE.Texture | null = null;
+
+/** Soft two-lobe headlight pool painted on a canvas (top of the image = far end). */
+export function headlightTexture() {
+  if (beam) return beam;
+  const c = document.createElement("canvas");
+  c.width = 256;
+  c.height = 384;
+  const g = c.getContext("2d")!;
+  g.globalCompositeOperation = "lighter";
+  const blob = (x: number, y: number, rx: number, ry: number, alpha: number) => {
+    g.save();
+    g.translate(x, y);
+    g.scale(rx, ry);
+    const gr = g.createRadialGradient(0, 0, 0, 0, 0, 1);
+    gr.addColorStop(0, `rgba(255,244,218,${alpha})`);
+    gr.addColorStop(0.45, `rgba(255,240,208,${alpha * 0.45})`);
+    gr.addColorStop(1, "rgba(255,236,200,0)");
+    g.fillStyle = gr;
+    g.beginPath();
+    g.arc(0, 0, 1, 0, Math.PI * 2);
+    g.fill();
+    g.restore();
+  };
+  blob(96, 200, 84, 176, 0.55);
+  blob(160, 200, 84, 176, 0.55);
+  blob(128, 280, 110, 100, 0.35);
+  beam = new THREE.CanvasTexture(c);
+  beam.colorSpace = THREE.SRGBColorSpace;
+  return beam;
+}
+
 const M = (x: number, y: number, z: number, ry = 0, rx = 0) =>
   new THREE.Matrix4().compose(new THREE.Vector3(x, y, z), new THREE.Quaternion().setFromEuler(new THREE.Euler(rx, ry, 0, "YXZ")), new THREE.Vector3(1, 1, 1));
 

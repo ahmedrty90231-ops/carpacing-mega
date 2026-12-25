@@ -22,6 +22,8 @@ export class CarAudio {
   private squealFilter!: BiquadFilterNode;
   private hornGain!: GainNode;
   private remoteHornGain!: GainNode;
+  private subOsc!: OscillatorNode;
+  private subGain!: GainNode;
   private noise!: AudioBuffer;
   private profile: SoundProfile = CAR_SPECS.ferrari.sound;
   volume = 0.7;
@@ -138,6 +140,21 @@ export class CarAudio {
     chop.connect(this.exhaustGain);
     this.exhaustGain.connect(this.master);
 
+    // V8 sub-bass: a sine an octave below the firing note, gently saturated so that
+    // small speakers still reproduce its harmonics
+    this.subOsc = ctx.createOscillator();
+    this.subGain = gain(0);
+    const subShaper = ctx.createWaveShaper();
+    const subCurve = new Float32Array(256);
+    for (let i = 0; i < 256; i++) subCurve[i] = Math.tanh((i / 128 - 1) * 2.2);
+    subShaper.curve = subCurve;
+    const subLow = biquad("lowpass", 120, 0.7);
+    this.subOsc.connect(subShaper);
+    subShaper.connect(subLow);
+    subLow.connect(this.subGain);
+    this.subGain.connect(this.master);
+    this.subOsc.start();
+
     this.squealFilter = biquad("bandpass", 1100, 9);
     this.squealGain = gain(0);
     noiseSource().connect(this.squealFilter);
@@ -184,6 +201,8 @@ export class CarAudio {
     this.intakeGain.gain.setTargetAtTime(on ? p.intake * (0.008 + throttle * load * 0.09) : 0, t, 0.08);
     this.exhaustFilter.frequency.setTargetAtTime(130 + rpm * 0.07 + throttle * 260, t, 0.06);
     this.exhaustGain.gain.setTargetAtTime(on ? p.exhaust * (0.07 + throttle * 0.17 + load * 0.04) : 0, t, 0.06);
+    this.subOsc.frequency.setTargetAtTime(Math.max(28, f * 0.5), t, 0.03);
+    this.subGain.gain.setTargetAtTime(on ? (p.sub ?? 0) * (0.11 + throttle * 0.13 + load * 0.03) : 0, t, 0.07);
     this.squealGain.gain.setTargetAtTime(squeal * 0.32, t, 0.05);
     this.squealFilter.frequency.setTargetAtTime(850 + squeal * 450 + Math.random() * 120, t, 0.05);
     this.hornGain.gain.setTargetAtTime(horn ? 0.14 : 0, t, 0.01);
@@ -220,6 +239,38 @@ export class CarAudio {
     g.connect(this.master);
     s.start(t);
     s.stop(t + 0.3);
+  }
+
+  /** Short exhaust pop with a low thump on a gear change. */
+  shiftPop(power = 1) {
+    if (!this.ctx) return;
+    const ctx = this.ctx;
+    const t = ctx.currentTime + 0.02;
+    const src = ctx.createBufferSource();
+    src.buffer = this.noise;
+    const band = ctx.createBiquadFilter();
+    band.type = "bandpass";
+    band.frequency.value = 420;
+    band.Q.value = 0.8;
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(0.75 * power, t + 0.006);
+    g.gain.exponentialRampToValueAtTime(0.001, t + 0.09);
+    src.connect(band);
+    band.connect(g);
+    g.connect(this.master);
+    src.start(t, Math.random());
+    src.stop(t + 0.12);
+    const o = ctx.createOscillator();
+    const og = ctx.createGain();
+    o.frequency.setValueAtTime(130, t);
+    o.frequency.exponentialRampToValueAtTime(45, t + 0.1);
+    og.gain.setValueAtTime(0.4 * power, t);
+    og.gain.exponentialRampToValueAtTime(0.001, t + 0.12);
+    o.connect(og);
+    og.connect(this.master);
+    o.start(t);
+    o.stop(t + 0.14);
   }
 
   silence() {
