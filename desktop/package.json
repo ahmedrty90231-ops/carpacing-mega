@@ -1,0 +1,27 @@
+{
+  "name": "grand-parking-desktop",
+  "productName": "Grand Parking",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Grand Parking for Windows",
+  "author": "Grand Parking",
+  "main": "main.cjs",
+  "scripts": {
+    "copy": "node copy.cjs",
+    "start": "npm run copy && electron .",
+    "dist": "npm run copy && electron-builder --win portable nsis --x64"
+  },
+  "devDependencies": {
+    "electron": "^45.8.2",
+    "electron-builder": "^26.18.0"
+  },
+  "build": {
+    "appId": "com.grandparking.app",
+    "productName": "Grand Parking",
+    "directories": { "output": "release" },
+    "files": ["main.cjs", "package.json", "app/**"],
+    "win": { "target": ["portable", "nsis"] },
+    "portable": { "artifactName": "GrandParking-portable-${version}.exe" },
+    "nsis": { "artifactName": "GrandParking-setup-${version}.exe", "oneClick": false, "allowToChangeInstallationDirectory": true }
+  }
+}

@@ -2,16 +2,15 @@
 import * as THREE from "three";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { DRACOLoader } from "three/examples/jsm/loaders/DRACOLoader.js";
-import type { CarId, Settings } from "./settings";
+import { buildProceduralModel, type ProcId } from "./carBodies";
+import { CAR_SPECS } from "./carSpecs";
+import { CAR_IDS, type CarId, type RoofType, type Settings } from "./settings";
 import { TRACK } from "./physics";
 
 const THREE_REPO = "https://raw.githubusercontent.com/mrdoob/three.js/dev/examples";
 const KHRONOS = "https://raw.githubusercontent.com/KhronosGroup/glTF-Sample-Assets/main/Models";
 
-export const CAR_LIST: { id: CarId; name: string; note: string }[] = [
-  { id: "ferrari", name: "Ferrari 458 Italia", note: "three.js · 1.6 МБ" },
-  { id: "concept", name: "GT Concept", note: "Khronos · 11 МБ" },
-];
+export const CAR_LIST = CAR_IDS.map((id) => ({ id, name: CAR_SPECS[id].name, note: CAR_SPECS[id].note }));
 
 const draco = new DRACOLoader();
 draco.setDecoderPath("https://www.gstatic.com/draco/versioned/decoders/1.5.7/");
@@ -58,12 +57,15 @@ interface Template {
 }
 const cache = new Map<CarId, Promise<Template>>();
 
-const WHEEL_NAMES: Record<CarId, string[]> = {
+type GlbId = "ferrari" | "concept";
+const isProc = (id: CarId): id is ProcId => id === "priora" || id === "m5" || id === "cls63";
+
+const WHEEL_NAMES: Record<GlbId, string[]> = {
   ferrari: ["wheel_fl", "wheel_fr", "wheel_rl", "wheel_rr"],
   concept: ["WheelFrontL", "WheelFrontR", "WheelRearL", "WheelRearR"],
 };
 
-function rig(scene: THREE.Object3D, id: CarId): Template {
+function rig(scene: THREE.Object3D, id: GlbId): Template {
   scene.updateMatrixWorld(true);
   const nodes = WHEEL_NAMES[id].map((n) => scene.getObjectByName(n));
   if (nodes.some((n) => !n)) throw new Error("wheel nodes not found in " + id);
@@ -137,12 +139,14 @@ function rig(scene: THREE.Object3D, id: CarId): Template {
 }
 
 async function loadTemplate(id: CarId, onProgress?: (p: number) => void): Promise<Template> {
+  if (isProc(id)) return buildProceduralModel(id);
   const url =
     id === "ferrari" ? `${THREE_REPO}/models/gltf/ferrari.glb` : `${KHRONOS}/CarConcept/glTF-Binary/CarConcept.glb`;
   const total = id === "ferrari" ? 1681572 : 11778688;
   const gltf = await gltfLoader.loadAsync(url, (e) => onProgress?.(Math.min(1, e.loaded / (e.total || total))));
   const t = rig(gltf.scene, id);
   if (id === "ferrari") {
+    addFerrariRoof(t.root);
     // baked contact shadow from the official three.js example
     const ao = new THREE.TextureLoader().load(`${THREE_REPO}/models/gltf/ferrari_ao.png`);
     const mesh = new THREE.Mesh(
@@ -168,11 +172,111 @@ export function getTemplate(id: CarId, onProgress?: (p: number) => void) {
   return p;
 }
 
+// ------------------------------------------------------------------ Ferrari roof
+/** Smooth surface through rows of points (all rows the same length). */
+function surface(rows: number[][][]) {
+  const n = rows[0].length;
+  const idx: number[] = [];
+  for (let r = 0; r < rows.length - 1; r++) {
+    for (let i = 0; i < n - 1; i++) {
+      const a = r * n + i;
+      idx.push(a, a + n, a + 1, a + 1, a + n, a + n + 1);
+    }
+  }
+  const g = new THREE.BufferGeometry().setFromPoints(rows.flat().map(([x, y, z]) => new THREE.Vector3(x, y, z)));
+  g.setIndex(idx);
+  g.computeVertexNormals();
+  return g;
+}
+
+/**
+ * The downloadable 458 is the open Spider. This repairs stray transparency and adds a hard top
+ * whose edges follow the windscreen header, door sills and headrest fairings of that mesh.
+ */
+function addFerrariRoof(root: THREE.Group) {
+  root.traverse((o) => {
+    const m = o as THREE.Mesh;
+    if (!m.isMesh || m.userData.role === "glass") return;
+    const mat = m.material as THREE.Material;
+    mat.transparent = false;
+    mat.opacity = 1;
+    mat.depthWrite = true;
+    mat.side = THREE.DoubleSide;
+  });
+
+  const top = new THREE.Group();
+  top.name = "hardtop";
+  const paint = new THREE.MeshStandardMaterial({ side: THREE.DoubleSide });
+  const black = new THREE.MeshStandardMaterial({ color: 0x0b0c0e, roughness: 0.3, metalness: 0.4, side: THREE.DoubleSide });
+  const add = (geo: THREE.BufferGeometry, role: "paint" | "glass" | "black") => {
+    const m = new THREE.Mesh(geo, role === "black" ? black : paint);
+    if (role !== "black") m.userData.role = role;
+    m.castShadow = role !== "glass";
+    top.add(m);
+  };
+
+  // roof panel: [z, centre height, half width, edge height]
+  const sections = [
+    [-0.175, 1.243, 0.585, 1.176],
+    [-0.02, 1.268, 0.59, 1.2],
+    [0.16, 1.279, 0.595, 1.213],
+    [0.36, 1.272, 0.59, 1.213],
+    [0.52, 1.256, 0.585, 1.205],
+    [0.66, 1.228, 0.575, 1.188],
+  ];
+  const across = [-1, -0.94, -0.75, -0.4, 0, 0.4, 0.75, 0.94, 1];
+  add(
+    surface(
+      sections.map(([z, c, w, e]) =>
+        across.map((u) => {
+          const a = Math.abs(u);
+          const y = a === 1 ? e : e + (c - e) * Math.pow(1 - a * a, 0.45);
+          // the front edge follows the curved windscreen header
+          return [u * w, y, z + (z === sections[0][0] ? a * a * 0.03 : 0)];
+        }),
+      ),
+    ),
+    "paint",
+  );
+  // rear window between the buttresses
+  add(
+    surface(
+      [
+        [0.66, 1.228, 0.37],
+        [0.82, 1.14, 0.36],
+        [1.02, 1.01, 0.34],
+      ].map(([z, y, w]) => [-1, -0.5, 0, 0.5, 1].map((u) => [u * w, y - u * u * 0.012, z])),
+    ),
+    "glass",
+  );
+  for (const s of [-1, 1]) {
+    const pts = (list: number[][]) => list.map(([x, y, z]) => [x * s, y, z]);
+    // flying buttress running down over the headrest fairing
+    add(surface([pts([[0.365, 1.216, 0.66], [0.47, 1.212, 0.66], [0.575, 1.188, 0.66]]), pts([[0.36, 1.13, 0.84], [0.49, 1.15, 0.84], [0.66, 1.09, 0.84]]), pts([[0.34, 1.01, 1.03], [0.52, 1.075, 1.04], [0.7, 1.0, 1.06]])]), "paint");
+    // quarter panel closing the side behind the window
+    add(surface([pts([[0.575, 1.188, 0.66], [0.66, 1.09, 0.84], [0.7, 1.0, 1.06]]), pts([[0.77, 0.95, 0.52], [0.775, 0.95, 0.8], [0.7, 1.0, 1.06]])]), "paint");
+    add(surface([pts([[0.585, 1.205, 0.52], [0.575, 1.188, 0.66]]), pts([[0.77, 0.95, 0.42], [0.77, 0.95, 0.52]])]), "black");
+    // side window from the A-pillar back to the quarter panel
+    add(
+      surface([
+        pts([[0.59, 1.172, -0.14], [0.59, 1.2, -0.02], [0.595, 1.213, 0.16], [0.59, 1.213, 0.36], [0.585, 1.205, 0.52]]),
+        pts([[0.775, 0.945, -0.5], [0.79, 0.93, -0.22], [0.8, 0.92, 0.04], [0.795, 0.93, 0.26], [0.77, 0.95, 0.42]]),
+      ]),
+      "glass",
+    );
+    const frame = new THREE.CatmullRomCurve3(pts([[0.778, 0.95, -0.5], [0.69, 1.09, -0.29], [0.592, 1.176, -0.14], [0.597, 1.214, 0.16], [0.587, 1.207, 0.52]]).map((p) => new THREE.Vector3(...p)), false, "catmullrom", 0.2);
+    add(new THREE.TubeGeometry(frame, 32, 0.016, 6), "black");
+  }
+  root.getObjectByName("chassis")!.add(top);
+}
+
 // ------------------------------------------------------------------ car instance
 export interface Look {
   paint: string;
   rim: string;
   tint: number;
+  roof: RoofType;
+  antichrome: boolean;
 }
 
 export interface Pose {
@@ -219,6 +323,8 @@ export class CarVisual {
   private paintMat: THREE.MeshPhysicalMaterial;
   private rimMat: THREE.MeshStandardMaterial;
   private glassMat: THREE.MeshPhysicalMaterial;
+  private chromeMat: THREE.MeshStandardMaterial;
+  private hardTop: THREE.Object3D[] = [];
   private tailMats: THREE.MeshStandardMaterial[] = [];
   private lamps: Record<string, THREE.Sprite[]> = { head: [], tail: [], brake: [], reverse: [], left: [], right: [] };
   readonly id: CarId | "fallback";
@@ -244,8 +350,12 @@ export class CarVisual {
       const wheel = this.steeringWheel.getWorldPosition(new THREE.Vector3());
       this.eye.set(wheel.x, Math.max(1.03, Math.min(1.13, wheel.y + 0.34)), wheel.z + 0.57);
     }
+    const eye = source.userData.eye as [number, number, number] | undefined;
+    if (eye) this.eye.set(...eye);
 
-    this.paintMat = new THREE.MeshPhysicalMaterial({ metalness: 0.65, roughness: 0.38, clearcoat: 1, clearcoatRoughness: 0.03 });
+    // double sided: pillars, roof and open shells stay solid when seen from inside
+    this.paintMat = new THREE.MeshPhysicalMaterial({ metalness: 0.65, roughness: 0.38, clearcoat: 1, clearcoatRoughness: 0.03, side: THREE.DoubleSide });
+    this.chromeMat = new THREE.MeshStandardMaterial({ metalness: 1 });
     this.rimMat = new THREE.MeshStandardMaterial({ metalness: 1, roughness: 0.28 });
     this.glassMat = new THREE.MeshPhysicalMaterial({ metalness: 0.2, roughness: 0.02, transparent: true, depthWrite: false, side: THREE.DoubleSide });
     this.model.traverse((o) => {
@@ -255,23 +365,31 @@ export class CarVisual {
       if (role === "paint") m.material = this.paintMat;
       else if (role === "rim") m.material = this.rimMat;
       else if (role === "glass") m.material = this.glassMat;
+      else if (role === "chrome") m.material = this.chromeMat;
       else if (role === "tail") {
         const mat = (m.material as THREE.MeshStandardMaterial).clone();
         m.material = mat;
         this.tailMats.push(mat);
       }
     });
+    this.model.traverse((o) => {
+      if (o.name === "hardtop") this.hardTop.push(o);
+    });
     this.setLook(look);
 
+    const pos = source.userData.lamps as { head: number[]; tail: number[]; reverse: number[] } | undefined;
     const lowY = id === "concept" ? 0.7 : 0.66;
+    const head = pos?.head ?? [0.72, lowY - 0.03, -2.12];
+    const tail = pos?.tail ?? [0.62, 0.82, 2.3];
+    const rev = pos?.reverse ?? [0.3, 0.55, 2.32];
     for (const sx of [-1, 1]) {
-      this.lamps.head.push(lamp(0xfff2d6, sx * 0.72, lowY - 0.03, -2.12, 0.42));
-      this.lamps.tail.push(lamp(0xaa0a08, sx * 0.62, 0.82, 2.3, 0.3));
-      this.lamps.brake.push(lamp(0xff1a10, sx * 0.62, 0.82, 2.33, 0.62));
-      this.lamps.reverse.push(lamp(0xffffff, sx * 0.3, 0.55, 2.32, 0.3));
+      this.lamps.head.push(lamp(0xfff2d6, sx * head[0], head[1], head[2], 0.42));
+      this.lamps.tail.push(lamp(0xaa0a08, sx * tail[0], tail[1], tail[2], 0.3));
+      this.lamps.brake.push(lamp(0xff1a10, sx * tail[0], tail[1], tail[2] + 0.03, 0.62));
+      this.lamps.reverse.push(lamp(0xffffff, sx * rev[0], rev[1], rev[2], 0.3));
       const arr = sx < 0 ? this.lamps.left : this.lamps.right;
-      arr.push(lamp(0xff9d00, sx * 0.93, 0.68, -1.95, 0.5));
-      arr.push(lamp(0xff9d00, sx * 0.88, 0.8, 2.2, 0.5));
+      arr.push(lamp(0xff9d00, sx * (head[0] + 0.2), head[1], head[2] + 0.2, 0.5));
+      arr.push(lamp(0xff9d00, sx * (tail[0] + 0.22), tail[1], tail[2] - 0.1, 0.5));
     }
     Object.values(this.lamps)
       .flat()
@@ -299,6 +417,9 @@ export class CarVisual {
     this.rimMat.color.set(look.rim);
     this.glassMat.color.set(0x9fb4bd).lerp(new THREE.Color(0x05070a), look.tint);
     this.glassMat.opacity = 0.16 + look.tint * 0.75;
+    this.chromeMat.color.set(look.antichrome ? 0x0c0d10 : 0xdfe4ea);
+    this.chromeMat.roughness = look.antichrome ? 0.28 : 0.12;
+    this.hardTop.forEach((o) => (o.visible = look.roof !== "cabrio"));
   }
 
   setPose(p: Pose) {
@@ -350,10 +471,11 @@ export class CarVisual {
     this.paintMat.dispose();
     this.rimMat.dispose();
     this.glassMat.dispose();
+    this.chromeMat.dispose();
   }
 }
 
-export const lookOf = (s: Settings): Look => ({ paint: s.paint, rim: s.rim, tint: s.tint });
+export const lookOf = (s: Settings): Look => ({ paint: s.paint, rim: s.rim, tint: s.tint, roof: s.roof, antichrome: s.antichrome });
 
 // ------------------------------------------------------------------ procedural cars
 type BodyType = "sedan" | "suv" | "hatch";

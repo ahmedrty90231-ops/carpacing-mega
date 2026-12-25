@@ -2,19 +2,43 @@
  * Serverless multiplayer over WebRTC (PeerJS). The host is the authority for room
  * settings and relays every guest message to the other guests (star topology).
  */
-import Peer, { type DataConnection } from "peerjs";
-import type { CarId, MapId, TimeOfDay } from "./settings";
+import Peer, { type DataConnection, type PeerOptions } from "peerjs";
+import type { CarId, MapId, RoofType, TimeOfDay } from "./settings";
 
 export const MAX_PLAYERS = 8;
 const PREFIX = "apex-park-v1-";
 
+const env = import.meta.env;
+
+/** Public STUN servers with fallbacks; an own TURN server can be added through env. */
 const ICE = {
   iceServers: [
     { urls: ["stun:stun.l.google.com:19302", "stun:stun1.l.google.com:19302"] },
+    { urls: ["stun:stun2.l.google.com:19302", "stun:stun3.l.google.com:19302", "stun:stun4.l.google.com:19302"] },
     { urls: "stun:stun.cloudflare.com:3478" },
     { urls: ["turn:eu-0.turn.peerjs.com:3478", "turn:us-0.turn.peerjs.com:3478"], username: "peerjs", credential: "peerjsp" },
+    ...(env.VITE_TURN_URL ? [{ urls: env.VITE_TURN_URL, username: env.VITE_TURN_USERNAME, credential: env.VITE_TURN_CREDENTIAL }] : []),
   ],
 };
+
+/** Signalling server: PeerJS cloud by default, or your own via VITE_PEER_*. */
+function peerOptions(): PeerOptions {
+  const o: PeerOptions = { config: ICE, pingInterval: 4000 };
+  if (env.VITE_PEER_HOST) {
+    o.host = env.VITE_PEER_HOST;
+    o.secure = env.VITE_PEER_SECURE ? env.VITE_PEER_SECURE === "true" : true;
+    o.port = Number(env.VITE_PEER_PORT) || (o.secure ? 443 : 9000);
+    o.path = env.VITE_PEER_PATH || "/";
+    if (env.VITE_PEER_KEY) o.key = env.VITE_PEER_KEY;
+  }
+  return o;
+}
+
+/** Exponential backoff: 1, 2, 4, 8, 16, 30 s (+ jitter). */
+const backoff = (attempt: number) => Math.min(30000, 1000 * 2 ** attempt) + Math.random() * 400;
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const TRANSIENT = ["network", "server-error", "socket-error", "socket-closed", "disconnected", "timeout"];
+const errType = (e: unknown) => (e as { type?: string }).type ?? "";
 
 export interface PlayerInfo {
   id: string;
@@ -23,6 +47,8 @@ export interface PlayerInfo {
   paint: string;
   rim: string;
   tint: number;
+  roof?: RoofType;
+  antichrome?: boolean;
 }
 
 /** Compact state snapshot: [x,y,z,h,steer,delta,spinF,spinR,speed,slip,pitch,roll,flags,rideHeight,camber] */
@@ -39,6 +65,7 @@ export type Msg =
   | { t: "chat"; id: string; name: string; text: string }
   | { t: "room"; time: TimeOfDay; map: MapId }
   | { t: "full" }
+  | { t: "bye" }
   | { t: "kick" };
 
 export interface NetHandlers {
@@ -50,6 +77,7 @@ export interface NetHandlers {
   onRoom: (time: TimeOfDay, map: MapId) => void;
   onWelcome: (time: TimeOfDay, map: MapId, host: [number, number, number, number], slot: number) => void;
   onClosed: (reason: string) => void;
+  onStatus: (text: string) => void;
   hostPose: () => [number, number, number, number];
   room: () => { time: TimeOfDay; map: MapId };
 }
@@ -59,97 +87,237 @@ export class Net {
   role: "host" | "client" | null = null;
   code = "";
   selfId = "";
+  status: "online" | "reconnecting" = "online";
   players = new Map<string, PlayerInfo>();
   private conns = new Map<string, DataConnection>();
   private me!: PlayerInfo;
-  private closed = false;
+  private closed = true;
+  /** bumped on every close() so stale async retries stop */
+  private session = 0;
+  private signalTimer = 0;
+  private signalAttempt = 0;
+  private rejoining = false;
 
-  constructor(private h: NetHandlers) {}
+  constructor(private h: NetHandlers) {
+    window.addEventListener("online", this.wake);
+    document.addEventListener("visibilitychange", this.wake);
+  }
+
+  /** Network came back or the app returned to the foreground: retry immediately. */
+  private wake = () => {
+    if (this.closed || document.hidden || !this.peer?.disconnected) return;
+    window.clearTimeout(this.signalTimer);
+    this.signalTimer = 0;
+    this.signalAttempt = 0;
+    this.scheduleSignal(100);
+  };
 
   async host(me: Omit<PlayerInfo, "id">): Promise<string> {
+    this.closed = false;
+    const session = this.session;
     for (let attempt = 0; attempt < 5; attempt++) {
       const code = String(Math.floor(1000 + Math.random() * 9000));
       try {
         const peer = await this.open(PREFIX + code);
-        this.peer = peer;
+        if (session !== this.session) {
+          peer.destroy();
+          break;
+        }
         this.role = "host";
         this.code = code;
         this.selfId = peer.id;
         this.me = { ...me, id: peer.id };
-        peer.on("connection", (c) => this.accept(c));
-        peer.on("disconnected", () => !this.closed && peer.reconnect());
+        this.watch(peer);
         return code;
       } catch (e) {
-        if ((e as { type?: string }).type !== "unavailable-id") throw e;
+        if (errType(e) !== "unavailable-id") throw e;
       }
     }
     throw new Error("Не удалось получить свободный код комнаты");
   }
 
   async join(code: string, me: Omit<PlayerInfo, "id">): Promise<void> {
+    this.closed = false;
+    const session = this.session;
     const peer = await this.open();
-    this.peer = peer;
+    if (session !== this.session) return peer.destroy();
     this.role = "client";
     this.code = code;
     this.selfId = peer.id;
     this.me = { ...me, id: peer.id };
-    await new Promise<void>((resolve, reject) => {
+    this.watch(peer);
+    try {
+      await this.connectHost(false);
+    } catch (e) {
+      this.close();
+      throw e;
+    }
+  }
+
+  /** Create a peer, retrying with backoff while the signalling server is unreachable. */
+  private async open(id?: string, attempts = 4): Promise<Peer> {
+    const session = this.session;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await new Promise<Peer>((resolve, reject) => {
+          const peer = id ? new Peer(id, peerOptions()) : new Peer(peerOptions());
+          const fail = (e: unknown) => {
+            clearTimeout(timer);
+            peer.destroy();
+            reject(e);
+          };
+          const timer = setTimeout(() => fail({ type: "timeout" }), 10000);
+          peer.once("open", () => {
+            clearTimeout(timer);
+            peer.off("error", fail);
+            resolve(peer);
+          });
+          peer.on("error", fail);
+        });
+      } catch (e) {
+        if (session !== this.session || !TRANSIENT.includes(errType(e))) throw e;
+        if (attempt >= attempts - 1) throw new Error("Сигнальный сервер недоступен. Проверьте интернет и попробуйте ещё раз.");
+        this.h.onStatus(`Сервер недоступен, повтор ${attempt + 2}/${attempts}…`);
+        await sleep(backoff(attempt));
+      }
+    }
+  }
+
+  private watch(peer: Peer) {
+    this.peer = peer;
+    peer.on("open", () => {
+      if (this.peer !== peer) return;
+      this.signalAttempt = 0;
+      this.setStatus("online", "Связь с сервером восстановлена");
+    });
+    if (this.role === "host") peer.on("connection", (c) => this.accept(c));
+    peer.on("disconnected", () => {
+      if (this.closed || this.peer !== peer) return;
+      // existing WebRTC channels survive a signalling drop, so only the server link is retried
+      if (this.role === "host") this.setStatus("reconnecting", "Сервер недоступен — переподключаемся…");
+      this.scheduleSignal();
+    });
+    peer.on("close", () => {
+      if (!this.closed && this.peer === peer) this.scheduleSignal();
+    });
+    // without a listener PeerJS errors would surface as uncaught
+    peer.on("error", (e) => console.warn("PeerJS:", errType(e), e.message));
+  }
+
+  private scheduleSignal(delay?: number) {
+    if (this.closed || this.signalTimer) return;
+    const session = this.session;
+    this.signalTimer = window.setTimeout(async () => {
+      this.signalTimer = 0;
+      const peer = this.peer;
+      if (session !== this.session || !peer) return;
+      if (peer.destroyed) {
+        try {
+          const next = await this.open(this.role === "host" ? PREFIX + this.code : undefined, 1);
+          if (session !== this.session) return next.destroy();
+          this.selfId = next.id;
+          this.me = { ...this.me, id: next.id };
+          this.signalAttempt = 0;
+          this.watch(next);
+          this.setStatus("online", "Связь с сервером восстановлена");
+        } catch {
+          if (session === this.session) this.scheduleSignal();
+        }
+      } else if (peer.disconnected) {
+        peer.reconnect();
+      }
+    }, delay ?? backoff(this.signalAttempt++));
+  }
+
+  private setStatus(status: "online" | "reconnecting", text: string) {
+    if (this.status === status) return;
+    this.status = status;
+    this.h.onStatus(text);
+  }
+
+  private connectHost(rejoin: boolean) {
+    const peer = this.peer!;
+    const session = this.session;
+    return new Promise<void>((resolve, reject) => {
+      const conn = peer.connect(PREFIX + this.code, { reliable: true, serialization: "json" });
+      let welcomed = false;
+      let done = false;
       const fail = (m: string) => {
+        if (done) return;
+        done = true;
         clearTimeout(timer);
-        this.close();
+        peer.off("error", onError);
+        conn.close();
         reject(new Error(m));
       };
-      const timer = setTimeout(() => fail("Хост не отвечает. Проверьте код и интернет-соединение."), 15000);
-      peer.on("error", (e) => fail((e as { type?: string }).type === "peer-unavailable" ? "Комната с таким кодом не найдена" : "Ошибка соединения: " + e.message));
-      const conn = peer.connect(PREFIX + code, { reliable: true, serialization: "json" });
+      const onError = (e: Error) => {
+        const t = errType(e);
+        if (t === "peer-unavailable") fail("Комната с таким кодом не найдена");
+        else if (!TRANSIENT.includes(t)) fail("Ошибка соединения: " + e.message);
+      };
+      const lost = () => {
+        if (welcomed && !this.closed && session === this.session && this.conns.get(conn.peer) === conn) void this.rejoin();
+      };
+      const timer = setTimeout(() => fail("Хост не отвечает. Проверьте код и интернет-соединение."), rejoin ? 9000 : 18000);
+      peer.on("error", onError);
       this.conns.set(conn.peer, conn);
       conn.on("iceStateChanged", (s) => {
-        if (s === "failed" && !this.closed) {
-          this.h.onClosed("Связь с хостом потеряна");
-          this.close();
-        }
+        if (s === "failed" || s === "closed") lost();
       });
       conn.on("open", () => conn.send({ t: "hello", p: this.me } satisfies Msg));
+      conn.on("close", () => (welcomed ? lost() : fail("Хост закрыл соединение")));
+      conn.on("error", (e) => console.warn("PeerJS channel:", e.message));
       conn.on("data", (d) => {
+        if (session !== this.session) return;
         const m = d as Msg;
         if (m.t === "welcome") {
+          done = welcomed = true;
           clearTimeout(timer);
+          peer.off("error", onError);
           m.players.forEach((p) => {
             this.players.set(p.id, p);
             this.h.onJoin(p);
           });
-          this.h.onWelcome(m.time, m.map, m.host, m.slot);
+          if (rejoin) this.h.onRoom(m.time, m.map);
+          else this.h.onWelcome(m.time, m.map, m.host, m.slot);
           resolve();
         } else if (m.t === "full") fail("Комната заполнена (8 игроков)");
         else this.receive(m);
       });
-      conn.on("close", () => {
-        if (!this.closed) {
-          this.h.onClosed("Хост отключился");
-          this.close();
-        }
-      });
     });
   }
 
-  private open(id?: string) {
-    return new Promise<Peer>((resolve, reject) => {
-      this.closed = false;
-      const peer = id ? new Peer(id, { config: ICE }) : new Peer({ config: ICE });
-      const timer = setTimeout(() => {
-        peer.destroy();
-        reject(new Error("Сигнальный сервер недоступен"));
-      }, 12000);
-      peer.once("open", () => {
-        clearTimeout(timer);
-        resolve(peer);
-      });
-      peer.once("error", (e) => {
-        clearTimeout(timer);
-        peer.destroy();
-        reject(e);
-      });
-    });
+  /** The data channel to the host died: retry before giving up. */
+  private async rejoin() {
+    if (this.rejoining) return;
+    this.rejoining = true;
+    const session = this.session;
+    this.setStatus("reconnecting", "Связь с хостом прервана — переподключаемся…");
+    this.players.forEach((_, id) => this.h.onLeave(id));
+    this.players.clear();
+    this.conns.clear();
+    for (let attempt = 0; attempt < 5 && session === this.session; attempt++) {
+      await sleep(backoff(attempt));
+      if (session !== this.session) break;
+      if (!this.peer || this.peer.destroyed || this.peer.disconnected) {
+        this.scheduleSignal(0);
+        await sleep(2500);
+        if (!this.peer || this.peer.destroyed || this.peer.disconnected) continue;
+      }
+      try {
+        await this.connectHost(true);
+        this.rejoining = false;
+        this.setStatus("online", "Снова в комнате");
+        return;
+      } catch {
+        /* next attempt */
+      }
+    }
+    this.rejoining = false;
+    if (session === this.session) {
+      this.h.onClosed("Связь с хостом потеряна");
+      this.close();
+    }
   }
 
   private accept(conn: DataConnection) {
@@ -157,6 +325,7 @@ export class Net {
       const m = d as Msg;
       const id = conn.peer;
       if (m.t === "hello") {
+        if (this.conns.has(id) && this.conns.get(id) !== conn) this.drop(id);
         if (this.conns.size >= MAX_PLAYERS - 1) {
           conn.send({ t: "full" } satisfies Msg);
           setTimeout(() => conn.close(), 500);
@@ -187,11 +356,14 @@ export class Net {
         this.relay(m, id);
       }
     });
-    conn.on("close", () => this.drop(conn.peer));
+    const gone = () => {
+      if (this.conns.get(conn.peer) === conn) this.drop(conn.peer);
+    };
+    conn.on("close", gone);
     conn.on("iceStateChanged", (s) => {
-      if (s === "failed") this.drop(conn.peer);
+      if (s === "failed" || s === "closed") gone();
     });
-    conn.on("error", () => this.drop(conn.peer));
+    conn.on("error", gone);
   }
 
   private drop(id: string) {
@@ -223,6 +395,10 @@ export class Net {
         break;
       case "room":
         this.h.onRoom(m.time, m.map);
+        break;
+      case "bye":
+        this.h.onClosed("Хост закрыл комнату");
+        this.close();
         break;
       case "kick":
         this.h.onClosed("Хост удалил вас из комнаты");
@@ -263,12 +439,26 @@ export class Net {
   close() {
     if (this.closed) return;
     this.closed = true;
-    this.conns.forEach((c) => c.close());
+    this.session++;
+    window.clearTimeout(this.signalTimer);
+    this.signalTimer = 0;
+    this.signalAttempt = 0;
+    this.rejoining = false;
+    this.status = "online";
+    const peer = this.peer;
+    if (this.role === "host") this.relay({ t: "bye" });
     this.conns.clear();
     this.players.clear();
-    this.peer?.destroy();
     this.peer = null;
     this.role = null;
     this.code = "";
+    // give the goodbye message a moment to leave
+    setTimeout(() => peer?.destroy(), 200);
+  }
+
+  dispose() {
+    this.close();
+    window.removeEventListener("online", this.wake);
+    document.removeEventListener("visibilitychange", this.wake);
   }
 }

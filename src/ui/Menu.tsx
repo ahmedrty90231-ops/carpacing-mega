@@ -1,7 +1,8 @@
 import { useState } from "react";
 import type { Engine, Hud } from "../game/engine";
 import { MISSIONS } from "../game/missions";
-import { setSettings, type MapId, type Settings, type TimeOfDay } from "../game/settings";
+import { CAR_LIST } from "../game/cars";
+import { selectCar, setSettings, type MapId, type Settings, type TimeOfDay } from "../game/settings";
 import { Label, Segmented, Slider } from "./controls";
 import { toggleFullscreen } from "./Hud";
 
@@ -32,6 +33,14 @@ const TIMES: [TimeOfDay, string][] = [
 function RoomSetup({ engine, settings, disabled }: { engine: Engine; settings: Settings; disabled: boolean }) {
   return (
     <>
+      <Label>Автомобиль</Label>
+      <div className="grid grid-cols-2 gap-1">
+        {CAR_LIST.map((c) => (
+          <button key={c.id} className={`btn min-h-9 px-1 text-xs ${settings.car === c.id ? "btn-on" : ""}`} onClick={() => selectCar(c.id)}>
+            {c.name}
+          </button>
+        ))}
+      </div>
       <Label>Локация {disabled && "(выбирает хост)"}</Label>
       <Segmented
         value={settings.map}
@@ -54,7 +63,9 @@ function Multiplayer({ hud, engine, settings, onDrive, invite }: Props) {
   const [error, setError] = useState("");
   const [copied, setCopied] = useState(false);
   const { role, players } = hud.room;
-  const link = `${location.origin}${location.pathname}?room=${hud.room.code}`;
+  // native builds have no public address: set VITE_PUBLIC_URL, otherwise only the code is copied
+  const web = import.meta.env.VITE_PUBLIC_URL || (location.protocol.startsWith("http") && location.hostname !== "localhost" ? location.origin + location.pathname : "");
+  const link = web ? `${web}?room=${hud.room.code}` : hud.room.code;
 
   const run = async (label: string, fn: () => Promise<unknown>, after?: () => void) => {
     setBusy(label);
@@ -124,7 +135,7 @@ function Multiplayer({ hud, engine, settings, onDrive, invite }: Props) {
                   .catch(() => window.prompt("Ссылка-приглашение", link));
               }}
             >
-              {copied ? "Скопировано ✓" : "Копировать ссылку-приглашение"}
+              {copied ? "Скопировано ✓" : web ? "Копировать ссылку-приглашение" : "Копировать код комнаты"}
             </button>
           </div>
           <RoomSetup engine={engine} settings={settings} disabled={role !== "host"} />

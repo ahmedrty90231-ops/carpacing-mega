@@ -1,20 +1,56 @@
-/** Procedural WebAudio: V8 engine, tyre squeal, horn, parktronic and blinker. */
+/**
+ * Procedural WebAudio: per-car engine (soft harmonic voices -> dynamic low-pass, plus
+ * filtered intake and exhaust noise), tyre squeal, horn, parktronic and blinker.
+ */
+import { CAR_SPECS, type SoundProfile } from "./carSpecs";
+
 export class CarAudio {
   private ctx: AudioContext | null = null;
   private master!: GainNode;
   private oscs: OscillatorNode[] = [];
+  private oscGains: GainNode[] = [];
   private engineGain!: GainNode;
   private filter!: BiquadFilterNode;
+  private lope!: OscillatorNode;
+  private lopeDepth!: GainNode;
+  private intakeFilter!: BiquadFilterNode;
+  private intakeGain!: GainNode;
+  private exhaustFilter!: BiquadFilterNode;
+  private exhaustGain!: GainNode;
+  private pulse!: OscillatorNode;
   private squealGain!: GainNode;
   private squealFilter!: BiquadFilterNode;
   private hornGain!: GainNode;
   private remoteHornGain!: GainNode;
   private noise!: AudioBuffer;
+  private profile: SoundProfile = CAR_SPECS.ferrari.sound;
   volume = 0.7;
 
   resume() {
     if (!this.ctx) this.init();
     if (this.ctx?.state === "suspended") void this.ctx.resume();
+  }
+
+  setProfile(p: SoundProfile) {
+    this.profile = p;
+    this.applyProfile();
+  }
+
+  private applyProfile() {
+    const ctx = this.ctx;
+    if (!ctx) return;
+    const p = this.profile;
+    // band-limited wave with a smooth roll-off instead of a harsh sawtooth
+    const n = 24;
+    const real = new Float32Array(n);
+    const imag = new Float32Array(n);
+    for (let h = 1; h < n; h++) imag[h] = (h % 2 ? 1 : 0.7) / Math.pow(h, p.rolloff);
+    const wave = ctx.createPeriodicWave(real, imag);
+    this.oscs.forEach((o, i) => {
+      o.setPeriodicWave(wave);
+      this.oscGains[i].gain.value = p.voices[i];
+    });
+    this.filter.Q.value = p.resonance;
   }
 
   private init() {
@@ -24,66 +60,98 @@ export class CarAudio {
     this.ctx = ctx;
     this.master = ctx.createGain();
     this.master.gain.value = this.volume;
-    this.master.connect(ctx.destination);
-
-    this.filter = ctx.createBiquadFilter();
-    this.filter.type = "lowpass";
-    this.filter.Q.value = 2;
-    this.engineGain = ctx.createGain();
-    this.engineGain.gain.value = 0;
-    const shaper = ctx.createWaveShaper();
-    const curve = new Float32Array(256);
-    for (let i = 0; i < 256; i++) curve[i] = Math.tanh((i / 128 - 1) * 2.2);
-    shaper.curve = curve;
-    shaper.connect(this.filter);
-    this.filter.connect(this.engineGain);
-    this.engineGain.connect(this.master);
-
-    const voices: [OscillatorType, number][] = [
-      ["sawtooth", 0.45],
-      ["square", 0.3],
-      ["sawtooth", 0.18],
-      ["triangle", 0.5],
-    ];
-    for (const [type, g] of voices) {
-      const o = ctx.createOscillator();
-      o.type = type;
-      const gn = ctx.createGain();
-      gn.gain.value = g;
-      o.connect(gn);
-      gn.connect(shaper);
-      o.start();
-      this.oscs.push(o);
-    }
+    const limiter = ctx.createDynamicsCompressor();
+    limiter.threshold.value = -10;
+    this.master.connect(limiter);
+    limiter.connect(ctx.destination);
 
     this.noise = ctx.createBuffer(1, ctx.sampleRate * 2, ctx.sampleRate);
     const d = this.noise.getChannelData(0);
     for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
-    const src = ctx.createBufferSource();
-    src.buffer = this.noise;
-    src.loop = true;
-    this.squealFilter = ctx.createBiquadFilter();
-    this.squealFilter.type = "bandpass";
-    this.squealFilter.frequency.value = 1100;
-    this.squealFilter.Q.value = 9;
-    this.squealGain = ctx.createGain();
-    this.squealGain.gain.value = 0;
-    src.connect(this.squealFilter);
+    const noiseSource = () => {
+      const src = ctx.createBufferSource();
+      src.buffer = this.noise;
+      src.loop = true;
+      src.start();
+      return src;
+    };
+    const biquad = (type: BiquadFilterType, freq: number, q: number) => {
+      const f = ctx.createBiquadFilter();
+      f.type = type;
+      f.frequency.value = freq;
+      f.Q.value = q;
+      return f;
+    };
+    const gain = (v: number) => {
+      const g = ctx.createGain();
+      g.gain.value = v;
+      return g;
+    };
+
+    // tonal part: voices -> soft saturation -> low-pass -> volume
+    this.filter = biquad("lowpass", 300, 1.5);
+    this.engineGain = gain(0);
+    const shaper = ctx.createWaveShaper();
+    const curve = new Float32Array(512);
+    for (let i = 0; i < 512; i++) curve[i] = Math.tanh((i / 256 - 1) * 1.4);
+    shaper.curve = curve;
+    const am = gain(1);
+    shaper.connect(this.filter);
+    this.filter.connect(am);
+    am.connect(this.engineGain);
+    this.engineGain.connect(this.master);
+    for (let i = 0; i < 4; i++) {
+      const o = ctx.createOscillator();
+      const g = gain(0);
+      o.detune.value = [0, -6, 4, 9][i];
+      o.connect(g);
+      g.connect(shaper);
+      o.start();
+      this.oscs.push(o);
+      this.oscGains.push(g);
+    }
+    // uneven cross-plane burble
+    this.lope = ctx.createOscillator();
+    this.lopeDepth = gain(0);
+    this.lope.connect(this.lopeDepth);
+    this.lopeDepth.connect(am.gain);
+    this.lope.start();
+
+    // intake hiss
+    this.intakeFilter = biquad("bandpass", 700, 0.9);
+    this.intakeGain = gain(0);
+    noiseSource().connect(this.intakeFilter);
+    this.intakeFilter.connect(this.intakeGain);
+    this.intakeGain.connect(this.master);
+
+    // exhaust: low noise chopped at the firing frequency
+    this.exhaustFilter = biquad("lowpass", 260, 0.8);
+    this.exhaustGain = gain(0);
+    const chop = gain(0.55);
+    this.pulse = ctx.createOscillator();
+    const pulseDepth = gain(0.45);
+    this.pulse.connect(pulseDepth);
+    pulseDepth.connect(chop.gain);
+    this.pulse.start();
+    noiseSource().connect(this.exhaustFilter);
+    this.exhaustFilter.connect(chop);
+    chop.connect(this.exhaustGain);
+    this.exhaustGain.connect(this.master);
+
+    this.squealFilter = biquad("bandpass", 1100, 9);
+    this.squealGain = gain(0);
+    noiseSource().connect(this.squealFilter);
     this.squealFilter.connect(this.squealGain);
     this.squealGain.connect(this.master);
-    src.start();
 
     const makeHorn = (freqs: number[]) => {
-      const g = ctx.createGain();
-      g.gain.value = 0;
+      const g = gain(0);
       g.connect(this.master);
       for (const f of freqs) {
         const o = ctx.createOscillator();
         o.type = "square";
         o.frequency.value = f;
-        const lp = ctx.createBiquadFilter();
-        lp.type = "lowpass";
-        lp.frequency.value = 2200;
+        const lp = biquad("lowpass", 2200, 1);
         o.connect(lp);
         lp.connect(g);
         o.start();
@@ -92,6 +160,7 @@ export class CarAudio {
     };
     this.hornGain = makeHorn([405, 508]);
     this.remoteHornGain = makeHorn([370, 466]);
+    this.applyProfile();
   }
 
   setVolume(v: number) {
@@ -102,11 +171,19 @@ export class CarAudio {
   update(rpm: number, throttle: number, on: boolean, squeal: number, horn: boolean, remoteHorn: number) {
     if (!this.ctx) return;
     const t = this.ctx.currentTime;
-    const f = Math.max(20, (rpm / 60) * 4); // V8 firing frequency
-    const ratios = [1, 0.5, 1.51, 0.25];
-    this.oscs.forEach((o, i) => o.frequency.setTargetAtTime(f * ratios[i], t, 0.03));
-    this.filter.frequency.setTargetAtTime(260 + rpm * 0.28 + throttle * 1500, t, 0.05);
-    this.engineGain.gain.setTargetAtTime(on ? 0.07 + throttle * 0.11 + (rpm / 8500) * 0.05 : 0, t, 0.06);
+    const p = this.profile;
+    const f = Math.max(12, (rpm / 60) * (p.cylinders / 2)); // firing frequency
+    [0.25, 0.5, 1, 2].forEach((r, i) => this.oscs[i].frequency.setTargetAtTime(f * r, t, 0.03));
+    const load = Math.min(1, rpm / 7000);
+    this.filter.frequency.setTargetAtTime(p.cutoff + rpm * p.cutoffRpm + throttle * p.cutoffThrottle, t, 0.06);
+    this.engineGain.gain.setTargetAtTime(on ? 0.1 + throttle * 0.11 + load * 0.05 : 0, t, 0.06);
+    this.lope.frequency.setTargetAtTime(f / 8, t, 0.05);
+    this.lopeDepth.gain.setTargetAtTime(p.lope * (1 - load * 0.75), t, 0.1);
+    this.pulse.frequency.setTargetAtTime(f, t, 0.03);
+    this.intakeFilter.frequency.setTargetAtTime(350 + rpm * 0.22 + throttle * 500, t, 0.08);
+    this.intakeGain.gain.setTargetAtTime(on ? p.intake * (0.008 + throttle * load * 0.09) : 0, t, 0.08);
+    this.exhaustFilter.frequency.setTargetAtTime(130 + rpm * 0.07 + throttle * 260, t, 0.06);
+    this.exhaustGain.gain.setTargetAtTime(on ? p.exhaust * (0.07 + throttle * 0.17 + load * 0.04) : 0, t, 0.06);
     this.squealGain.gain.setTargetAtTime(squeal * 0.32, t, 0.05);
     this.squealFilter.frequency.setTargetAtTime(850 + squeal * 450 + Math.random() * 120, t, 0.05);
     this.hornGain.gain.setTargetAtTime(horn ? 0.14 : 0, t, 0.01);
@@ -153,5 +230,6 @@ export class CarAudio {
     void this.ctx?.close();
     this.ctx = null;
     this.oscs = [];
+    this.oscGains = [];
   }
 }

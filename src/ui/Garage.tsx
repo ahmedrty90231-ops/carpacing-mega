@@ -1,6 +1,6 @@
 import { CAR_LIST } from "../game/cars";
-import { setSettings, type Settings } from "../game/settings";
-import { Label, Slider } from "./controls";
+import { selectCar, setSettings, type Settings } from "../game/settings";
+import { Label, Segmented, Slider } from "./controls";
 
 const PAINTS = ["#a3121a", "#d9a50b", "#f0efea", "#141518", "#8d9197", "#173a6b", "#0e4a36", "#6a1f3a", "#b9621c", "#4b5563"];
 const RIMS = ["#c7cbd1", "#2a2c30", "#8a6d3b", "#f4f4f2", "#6b1d1d"];
@@ -32,15 +32,27 @@ export default function Garage({ settings, loading, onBack, onDrive }: { setting
         </div>
         <div className="pan-y min-h-0 flex-1 px-4 pb-3">
           <Label>Автомобиль</Label>
-          <div className="grid grid-cols-2 gap-1">
+          <div className="grid grid-cols-1 gap-1 sm:grid-cols-2">
             {CAR_LIST.map((c) => (
-              <button key={c.id} className={`btn flex-col !gap-0 py-1.5 text-xs ${settings.car === c.id ? "btn-on" : ""}`} onClick={() => setSettings({ car: c.id })}>
+              <button key={c.id} className={`btn flex-col !gap-0 py-1.5 text-xs ${settings.car === c.id ? "btn-on" : ""}`} onClick={() => selectCar(c.id)}>
                 {c.name}
                 <span className="text-[10px] font-normal opacity-70">{c.note}</span>
               </button>
             ))}
           </div>
           {loading < 1 && <div className="mt-1 text-xs">Загрузка модели… {Math.round(loading * 100)}%</div>}
+          {settings.car === "ferrari" && (
+            <>
+              <Label>Крыша Ferrari</Label>
+              <Segmented value={settings.roof} options={[["coupe", "Купе"], ["cabrio", "Кабриолет"]]} onChange={(roof) => setSettings({ roof })} />
+            </>
+          )}
+          {(settings.car === "priora" || settings.car === "m5" || settings.car === "cls63") && (
+            <>
+              <Label>Декор кузова</Label>
+              <Segmented value={settings.antichrome ? "a" : "c"} options={[["c", "Хром"], ["a", "Антихром"]]} onChange={(v) => setSettings({ antichrome: v === "a" })} />
+            </>
+          )}
           <Label>Кузов</Label>
           <Swatches colors={PAINTS} value={settings.paint} onPick={(paint) => setSettings({ paint })} />
           <Label>Диски</Label>
@@ -49,8 +61,8 @@ export default function Garage({ settings, loading, onBack, onDrive }: { setting
           <Slider label="Тонировка" value={settings.tint} min={0} max={0.95} step={0.05} onChange={(tint) => setSettings({ tint })} fmt={(v) => `${Math.round(v * 100)}%`} />
           <Slider label="Угол выворота" value={settings.maxSteer} min={30} max={55} step={1} onChange={(maxSteer) => setSettings({ maxSteer })} fmt={(v) => `${v}°`} />
           <Slider label="Жёсткость подвески" value={settings.stiffness} min={0.5} max={2} step={0.1} onChange={(stiffness) => setSettings({ stiffness })} fmt={(v) => `${v.toFixed(1)}×`} />
-          <Slider label="Клиренс" value={settings.rideHeight} min={-0.06} max={0.08} step={0.01} onChange={(rideHeight) => setSettings({ rideHeight })} fmt={(v) => `${v > 0 ? "+" : ""}${Math.round(v * 100)} см`} />
-          <Slider label="Развал колёс" value={settings.camber} min={0} max={9} step={0.5} onChange={(camber) => setSettings({ camber })} fmt={(v) => `−${v}°`} />
+          <Slider label={settings.car === "priora" ? "Клиренс (занижение)" : "Клиренс"} value={settings.rideHeight} min={settings.car === "priora" ? -0.12 : -0.06} max={0.08} step={0.01} onChange={(rideHeight) => setSettings({ rideHeight })} fmt={(v) => `${v > 0 ? "+" : ""}${Math.round(v * 100)} см`} />
+          <Slider label="Развал колёс" value={settings.camber} min={0} max={settings.car === "priora" ? 12 : 9} step={0.5} onChange={(camber) => setSettings({ camber })} fmt={(v) => `−${v}°`} />
           <button className="btn btn-on mt-3 h-11 w-full" onClick={onDrive}>Выехать</button>
         </div>
       </div>

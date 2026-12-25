@@ -1,5 +1,7 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { CAMERAS, type Engine, type Hud as HudData } from "../game/engine";
+import { CAR_SPECS } from "../game/carSpecs";
+import { hudLayout } from "../game/hudLayout";
 import { touchInput } from "../game/input";
 import { setSettings, type Settings } from "../game/settings";
 import { Dial } from "./Gauges";
@@ -15,6 +17,16 @@ export function toggleFullscreen() {
   el.requestFullscreen?.()
     .then(() => (screen.orientation as ScreenOrientation & { lock?: (o: string) => Promise<void> }).lock?.("landscape"))
     .catch(() => {});
+}
+
+function useViewport() {
+  const [size, setSize] = useState({ width: window.innerWidth, height: window.innerHeight });
+  useEffect(() => {
+    const f = () => setSize({ width: window.innerWidth, height: window.innerHeight });
+    window.addEventListener("resize", f);
+    return () => window.removeEventListener("resize", f);
+  }, []);
+  return size;
 }
 
 export function useCompact() {
@@ -35,7 +47,7 @@ function TopButton({ on, onClick, title, children }: { on?: boolean; onClick?: (
   );
 }
 
-function Parktronic({ sensors }: { sensors: number[] }) {
+function Parktronic({ sensors, height }: { sensors: number[]; height: number }) {
   const active = sensors.filter((s) => s < 999);
   if (!active.length) return null;
   const min = Math.min(...active);
@@ -52,8 +64,8 @@ function Parktronic({ sensors }: { sensors: number[] }) {
   ];
   const color = (d: number) => (d < 40 ? "#d92d20" : d < 110 ? "#e8a317" : "#2e9e50");
   return (
-    <div className="glass flex items-center gap-2 rounded-xl px-2 py-1">
-      <svg viewBox="0 0 100 140" className="h-16 w-12">
+    <div data-hud="parktronic" className="glass flex shrink-0 items-center gap-2 overflow-hidden rounded-xl px-2" style={{ height }}>
+      <svg viewBox="0 0 100 140" style={{ height: height - 6, width: (height - 6) * 0.72 }}>
         <rect x="30" y="24" width="40" height="92" rx="14" fill="none" stroke="currentColor" strokeWidth="3" />
         <path d="M36 50 Q50 42 64 50 M36 94 Q50 100 64 94" fill="none" stroke="currentColor" strokeWidth="2" />
         {pos.map(([x, y, r], i) => {
@@ -160,8 +172,11 @@ export default function Hud({ hud, engine, settings, onMenu }: { hud: HudData; e
     return () => clearTimeout(t);
   }, [hud.toast?.id]);
 
-  // smaller instruments in the cockpit view so they do not hide the steering wheel
-  const dial = hud.camera === 1 ? (compact ? "min(18vh, 10vw)" : "115px") : compact ? "min(25vh, 13vw)" : "170px";
+  const view = useViewport();
+  const layout = hudLayout({ ...view, touch, manual, camera: hud.camera });
+  const dial = `${layout.dial}px`;
+  const spec = CAR_SPECS[settings.car];
+  const reversing = hud.gear === "R" && hud.camera !== 3;
   const m = hud.mission;
   const arrow = (side: "left" | "right") => {
     const lit = hud.blink && (hud[side] || hud.hazard);
@@ -216,6 +231,9 @@ export default function Hud({ hud, engine, settings, onMenu }: { hud: HudData; e
         {/* left column: chat and mission */}
         <div className="absolute top-12 left-2 flex flex-col gap-1.5">
           {hud.room.role && <Chat hud={hud} engine={engine} />}
+          {hud.room.status === "reconnecting" && (
+            <div className="glass rounded-lg px-2 py-1 text-xs font-semibold" style={{ color: "var(--accent)" }}>⟳ Переподключение…</div>
+          )}
           {m && m.status === "run" && (
             <div className="glass w-52 rounded-xl p-2 text-xs">
               <div className="flex justify-between font-bold">
@@ -248,18 +266,28 @@ export default function Hud({ hud, engine, settings, onMenu }: { hud: HudData; e
         )}
 
         {toast && (
-          <div className="glass absolute top-[30%] left-1/2 max-w-[80%] -translate-x-1/2 rounded-xl px-4 py-2 text-center text-sm font-semibold">{toast}</div>
+          <div
+            className="glass absolute z-10 w-max rounded-xl px-3 py-2 text-center text-sm font-semibold"
+            style={
+              // while reversing keep clear of the camera window and the parktronic
+              reversing && view.width >= 560
+                ? { top: 48, left: 8, maxWidth: (view.width - layout.pip.width) / 2 - 20 }
+                : { top: reversing ? layout.pip.top + layout.pip.height + 6 : "30%", left: "50%", transform: "translateX(-50%)", maxWidth: "70%" }
+            }
+          >
+            {toast}
+          </div>
         )}
 
         {/* bottom centre: parktronic and instruments */}
-        <div className="absolute bottom-1 left-1/2 flex -translate-x-1/2 flex-col items-center gap-1">
-          <Parktronic sensors={hud.sensors} />
-          <div className="flex items-end gap-1">
-            <Dial value={hud.rpm / 1000} max={9} step={1} minor={0.5} redFrom={8} label="×1000 об/мин" sub={hud.gear} size={dial} />
+        <div data-hud="cluster" className="absolute flex w-max -translate-x-1/2 flex-col items-center gap-1" style={{ bottom: layout.bottom, left: `calc(50% + ${layout.offset}px)` }}>
+          <Parktronic sensors={hud.sensors} height={layout.parkHeight} />
+          <div data-hud="dials" className="flex items-end gap-1">
+            <Dial value={hud.rpm / 1000} max={spec.dialMax} step={1} minor={0.5} redFrom={Math.floor(spec.redline / 500) / 2} label="×1000 об/мин" sub={hud.gear} size={dial} />
             <Dial value={hud.speed} max={300} step={60} minor={20} label="км/ч" sub={String(Math.round(hud.speed))} size={dial} />
           </div>
           {!touch && (
-            <div className="hidden text-center text-[10px] text-white drop-shadow md:block">
+            <div className="hidden text-center text-[10px] whitespace-nowrap text-white drop-shadow md:block">
               WASD/стрелки — руль и педали · Пробел — ручник · Shift — сцепление · Q/E — передачи · V — камера · G — дрифт · H — гудок
             </div>
           )}
@@ -267,16 +295,16 @@ export default function Hud({ hud, engine, settings, onMenu }: { hud: HudData; e
 
         {/* bottom left: wheel */}
         {touch && (
-          <div className="absolute bottom-2 left-3">
+          <div data-hud="wheel" className="absolute bottom-2 left-3">
             <SteeringWheel steer={hud.steer} size={compact ? "min(46vh, 24vw)" : "240px"} />
           </div>
         )}
 
         {/* bottom right: pedals, selector, handbrake */}
-        <div className="absolute right-2 bottom-2 flex items-end gap-2">
+        <div data-hud="controls" className="absolute right-2 bottom-2 flex items-end gap-2">
           <div className="flex flex-col items-center gap-2">
             {touch && <Handbrake active={hud.handbrake} size={compact ? "min(17vh, 68px)" : "84px"} />}
-            <Selector hud={hud} manual={manual} engine={engine} />
+            <Selector hud={hud} manual={manual} engine={engine} gears={spec.manual.length} />
           </div>
           {touch && <Pedals hud={hud} manual={manual} compact={compact} />}
         </div>

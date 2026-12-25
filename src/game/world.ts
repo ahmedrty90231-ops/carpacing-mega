@@ -5,6 +5,7 @@ import type { TimeOfDay } from "./settings";
 import { box, circle, type Collider } from "./collision";
 import { StaticBatch } from "./batch";
 import { loadTruck, proceduralCar } from "./cars";
+import { buildCity, plantTrees } from "./scenery";
 
 const HDR_BASE = "https://raw.githubusercontent.com/mrdoob/three.js/dev/examples/textures/equirectangular/";
 export const L1 = 3.2;
@@ -119,6 +120,7 @@ export class World {
   private skyMat: THREE.ShaderMaterial;
   private lampMat = new THREE.MeshStandardMaterial({ color: 0xf4f1e8, emissive: 0xffe6b0, emissiveIntensity: 0 });
   private windowMat: THREE.MeshPhysicalMaterial;
+  private facadeMats: THREE.MeshStandardMaterial[] = [];
   private envCache = new Map<string, Promise<THREE.Texture>>();
   private pmrem: THREE.PMREMGenerator;
   private sunDir = new THREE.Vector3(0.4, 0.8, 0.3);
@@ -310,7 +312,8 @@ export class World {
     this.group.add(drift);
 
     this.buildGarage(b, concrete, slab, white, yellow);
-    this.trees(b);
+    this.trees();
+    this.facadeMats = buildCity(b);
     // bollards near mall entrance
     for (let x = -16; x <= 12; x += 3.5) {
       b.add(new THREE.CylinderGeometry(0.12, 0.12, 0.9, 10), metal, M(x, 0.65, -50.4), true);
@@ -451,48 +454,11 @@ export class World {
     });
   }
 
-  private trees(b: StaticBatch) {
-    const trunk = new THREE.MeshStandardMaterial({ color: 0x5b4632, roughness: 1 });
-    const leaves = new THREE.MeshStandardMaterial({ color: 0x46632f, roughness: 0.95, flatShading: true });
-    const leaves2 = new THREE.MeshStandardMaterial({ color: 0x5c7a37, roughness: 0.95, flatShading: true });
-    const crown = new THREE.IcosahedronGeometry(1.7, 1);
-    const tr = new THREE.CylinderGeometry(0.18, 0.28, 2.6, 7);
-    let i = 0;
-    const tree = (x: number, z: number) => {
-      const s = 0.85 + ((i * 37) % 10) / 20;
-      b.add(tr, trunk, M(x, 1.3, z));
-      const m = M(x, 3.6, z, i);
-      m.scale(new THREE.Vector3(s, s * 1.15, s));
-      b.add(crown, i % 3 ? leaves : leaves2, m);
-      i++;
-    };
-    for (let x = -112; x <= 84; x += 7.5) {
-      tree(x, 62);
-      tree(x + 3, -76);
-    }
-    for (let z = -68; z <= 56; z += 7.5) {
-      tree(-119, z);
-      tree(89, z);
-    }
-    // distant city blocks
-    const facadeTex = canvasTex(
-      128,
-      256,
-      (g) => {
-        g.fillStyle = "#ffffff";
-        g.fillRect(0, 0, 128, 256);
-        g.fillStyle = "#56687a";
-        for (let y = 10; y < 240; y += 22) for (let x = 8; x < 120; x += 20) g.fillRect(x, y, 12, 13);
-      },
-      [1, 1],
-    );
-    const blockMats = [0xc9c3b8, 0xa9b1ba, 0xb59e8a].map((c) => new THREE.MeshStandardMaterial({ color: c, map: facadeTex, roughness: 0.9 }));
-    for (let k = 0; k < 40; k++) {
-      const a = (k / 40) * Math.PI * 2;
-      const r = 170 + ((k * 53) % 60);
-      const h = 10 + ((k * 29) % 26);
-      b.add(new THREE.BoxGeometry(16, h, 16), blockMats[k % 3], M(Math.cos(a) * r - 15, h / 2, Math.sin(a) * r, -a));
-    }
+  private trees() {
+    const spots: [number, number][] = [];
+    for (let x = -112; x <= 84; x += 7.5) spots.push([x, 62], [x + 3, -76]);
+    for (let z = -68; z <= 56; z += 7.5) spots.push([-119, z], [89, z]);
+    plantTrees(this.group, spots);
   }
 
   private loadEnv(file: string) {
@@ -532,6 +498,8 @@ export class World {
     this.nightLights[2].intensity = t === "day" ? 30 : 45; // the car park is always lit
     this.windowMat.emissive.set(t === "day" ? 0x000000 : 0xffd9a0);
     this.windowMat.emissiveIntensity = t === "night" ? 0.45 : 0.14;
+    // soft window light in the evening and at night
+    this.facadeMats.forEach((m) => (m.emissiveIntensity = t === "day" ? 0 : t === "evening" ? 0.55 : 0.9));
     this.scene.environmentIntensity = cfg.ei;
     this.loadEnv(cfg.env)
       .then((env) => {

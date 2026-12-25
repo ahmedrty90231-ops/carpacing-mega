@@ -150,7 +150,7 @@ export function Handbrake({ active, size }: { active: boolean; size: string }) {
   );
 }
 
-export function Selector({ hud, manual, engine }: { hud: Hud; manual: boolean; engine: Engine }) {
+export function Selector({ hud, manual, engine, gears: count }: { hud: Hud; manual: boolean; engine: Engine; gears: number }) {
   const cell = "btn pointer-events-auto h-8 w-9 text-sm";
   if (!manual) {
     return (
@@ -169,7 +169,7 @@ export function Selector({ hud, manual, engine }: { hud: Hud; manual: boolean; e
     ["5", 5],
     ["", 9],
     ["N", 0],
-    ["", 9],
+    count > 5 ? ["6", 6] : ["", 9],
     ["2", 2],
     ["4", 4],
     ["R", -1],

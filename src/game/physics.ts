@@ -4,6 +4,7 @@
  * Convention: forward = (-sin h, -cos h), right = (cos h, -sin h), yawRate > 0 = turning left,
  * steering > 0 = turning right.
  */
+import { CAR_SPECS, type CarSpec } from "./carSpecs";
 import type { Settings } from "./settings";
 
 export const AXLE_F = 1.16;
@@ -12,14 +13,8 @@ export const WHEELBASE = AXLE_F + AXLE_R;
 export const TRACK = 1.66;
 export const WHEEL_R = 0.36;
 
-const MASS = 1420;
-const INERTIA = 2350;
 const G = 9.81;
 const CG_H = 0.46;
-const FINAL = 3.7;
-const IDLE = 850;
-const REDLINE = 8200;
-const RATIOS: Record<number, number> = { [-1]: -3.0, 1: 3.15, 2: 2.18, 3: 1.66, 4: 1.3, 5: 1.05, 6: 0.86 };
 const RPM = (w: number) => (w * 60) / (Math.PI * 2);
 const RAD = (rpm: number) => (rpm * Math.PI * 2) / 60;
 const clamp = (v: number, a: number, b: number) => Math.max(a, Math.min(b, v));
@@ -35,12 +30,15 @@ export interface Controls {
   handbrake: boolean;
 }
 
-function torqueCurve(rpm: number) {
-  const x = clamp(rpm / REDLINE, 0, 1.05);
-  return 430 * clamp(0.55 + 1.35 * x - 1.02 * x * x, 0.3, 1);
+function torqueCurve(spec: CarSpec, rpm: number) {
+  const x = clamp(rpm / spec.redline, 0, 1.05);
+  // turbo engines: fast spool, long plateau, mild fall-off near the limiter
+  if (spec.turbo) return spec.torque * clamp(Math.min(0.55 + x * 1.8, 1 - Math.max(0, x - 0.74) * 1.1), 0.5, 1);
+  return spec.torque * clamp(0.55 + 1.35 * x - 1.02 * x * x, 0.3, 1);
 }
 
 export class Vehicle {
+  spec: CarSpec = CAR_SPECS.ferrari;
   x = 0;
   y = 0;
   z = 0;
@@ -53,11 +51,11 @@ export class Vehicle {
   delta = 0; // road wheel angle (bicycle), radians
 
   engineOn = true;
-  engineW = RAD(IDLE);
-  rpm = IDLE;
+  engineW = RAD(850);
+  rpm = 850;
   selector: Selector = "P"; // automatic
   autoGear = 1;
-  gear = 0; // manual: -1 R, 0 N, 1..5
+  gear = 0; // manual: -1 R, 0 N, 1..6
   private shiftTimer = 0;
   private shiftCut = 0;
   private starting = 0;
@@ -111,14 +109,24 @@ export class Vehicle {
     this.autoGear = 1;
     this.gear = 0;
     this.engineOn = true;
-    this.engineW = RAD(IDLE);
-    this.rpm = IDLE;
+    this.engineW = RAD(this.spec.idle);
+    this.rpm = this.spec.idle;
+  }
+
+  setSpec(spec: CarSpec) {
+    this.spec = spec;
+    this.autoGear = Math.min(this.autoGear, spec.auto.length);
+    this.gear = Math.min(this.gear, spec.manual.length);
+    if (this.engineOn) {
+      this.engineW = RAD(spec.idle);
+      this.rpm = spec.idle;
+    }
   }
 
   startEngine() {
     this.engineOn = true;
     this.starting = 0.7;
-    this.engineW = RAD(IDLE * 1.5);
+    this.engineW = RAD(this.spec.idle * 1.5);
   }
 
   stopEngine() {
@@ -140,6 +148,13 @@ export class Vehicle {
   private sub(dt: number, c: Controls, s: Settings) {
     const manual = s.transmission === "manual";
     const drift = s.drift;
+    const spec = this.spec;
+    const MASS = spec.mass;
+    const INERTIA = spec.inertia;
+    const REDLINE = spec.redline;
+    const IDLE = spec.idle;
+    const FINAL = spec.final;
+    const autoRatio = (g: number) => (g === -1 ? -spec.reverse : spec.auto[g - 1]);
 
     // steering wheel moves with finite speed
     const ds = c.steerTarget - this.steer;
@@ -167,10 +182,10 @@ export class Vehicle {
     const wheelW = vf / WHEEL_R;
 
     if (manual) {
-      const ratio = this.gear === 0 ? 0 : RATIOS[this.gear] * FINAL;
+      const ratio = this.gear === 0 ? 0 : (this.gear === -1 ? -spec.reverse : spec.manual[this.gear - 1]) * FINAL;
       // friction point between pedal 0.85 (start of bite) and 0.25 (locked)
       const engage = ratio === 0 ? 0 : clamp((0.85 - c.clutch) / 0.6, 0, 1);
-      const cap = engage * engage * 650;
+      const cap = engage * engage * Math.max(300, spec.torque * 1.5);
       const driveW = wheelW * ratio;
       let clutchT = clamp((this.engineW - driveW) * 28, -cap, cap);
       let engineT = 0;
@@ -179,7 +194,7 @@ export class Vehicle {
         const thr = rpm > REDLINE ? 0 : c.throttle;
         const friction = 22 + rpm * 0.007;
         const idleT = clamp((IDLE - rpm) * 0.5 + friction, 0, 115);
-        engineT = thr * torqueCurve(rpm) + idleT * (1 - thr) - friction * (1 - thr * 0.6);
+        engineT = thr * torqueCurve(spec, rpm) + idleT * (1 - thr) - friction * (1 - thr * 0.6);
       } else {
         // dead engine gives compression resistance through an engaged clutch
         engineT = this.engineW > 0 ? -60 : 0;
@@ -211,7 +226,7 @@ export class Vehicle {
       this.shiftTimer -= dt;
       const dir = this.selector === "D" ? 1 : this.selector === "R" ? -1 : 0;
       const gearIndex = dir === -1 ? -1 : this.autoGear;
-      const ratio = RATIOS[gearIndex] * FINAL;
+      const ratio = autoRatio(gearIndex) * FINAL;
       const wheelRpm = Math.abs(RPM(wheelW * ratio));
       let targetRpm = IDLE + c.throttle * 2300;
       if (dir !== 0) targetRpm = Math.max(targetRpm, wheelRpm);
@@ -224,7 +239,7 @@ export class Vehicle {
         const conv = 1 + 0.35 * clamp(1 - Math.abs(vf) / 9, 0, 1);
         const cut = this.shiftCut > 0 ? 0.35 : 1;
         const over = wheelRpm > REDLINE ? 0 : 1;
-        driveForce = (dir * c.throttle * torqueCurve(Math.max(this.rpm, 2500)) * Math.abs(ratio) * conv * cut * over) / WHEEL_R;
+        driveForce = (dir * c.throttle * torqueCurve(spec, Math.max(this.rpm, 2500)) * Math.abs(ratio) * conv * cut * over) / WHEEL_R;
         // creep like a torque converter
         const along = vf * dir;
         if (c.brake < 0.05 && c.throttle < 0.1 && along < 1.9) driveForce += dir * clamp((1.9 - along) * 2200, 0, 2900);
@@ -232,14 +247,14 @@ export class Vehicle {
         if (c.throttle < 0.05 && along > 3) driveForce -= dir * (250 + this.rpm * 0.12);
       }
       if (dir === 1 && this.shiftTimer <= 0 && this.rearSlip < 0.4) {
-        const up = 2900 + c.throttle * 4700;
+        const up = REDLINE * (0.35 + c.throttle * 0.57);
         const down = 1500 + c.throttle * 2300;
-        if (wheelRpm > up && this.autoGear < 6) {
+        if (wheelRpm > up && this.autoGear < spec.auto.length) {
           this.autoGear++;
           this.shiftTimer = 0.7;
           this.shiftCut = 0.18;
         } else if (wheelRpm < down && this.autoGear > 1) {
-          const lower = Math.abs(RPM(wheelW * RATIOS[this.autoGear - 1] * FINAL));
+          const lower = Math.abs(RPM(wheelW * autoRatio(this.autoGear - 1) * FINAL));
           if (lower < up * 0.92) {
             this.autoGear--;
             this.shiftTimer = 0.5;
@@ -252,10 +267,17 @@ export class Vehicle {
     // ---------------- tyre forces ----------------
     const nF = Math.max(1500, (MASS * G * AXLE_R) / WHEELBASE - (MASS * this.accF * CG_H) / WHEELBASE);
     const nR = Math.max(1500, (MASS * G * AXLE_F) / WHEELBASE + (MASS * this.accF * CG_H) / WHEELBASE);
-    const muF = drift ? 1.32 : 1.28;
-    const muR = drift ? 1.02 : 1.42;
+    const muF = spec.muF + (drift ? 0.04 : 0);
+    const muR = drift ? spec.muRDrift : spec.muR;
 
-    let fxR = driveForce;
+    // drivetrain layout: FWD / AWD / RWD can differ between Grip and Drift
+    const front = drift ? spec.frontDrift : spec.frontGrip;
+    let fxF = driveForce * front;
+    const limitF = muF * nF;
+    if (Math.abs(fxF) > limitF * 0.72) fxF = Math.sign(fxF) * limitF * 0.72;
+    const usageF = clamp(Math.abs(fxF) / limitF, 0, 1);
+
+    let fxR = driveForce * (1 - front);
     const limit = muR * nR;
     let spin = 0;
     if (!drift && Math.abs(fxR) > limit * 0.75) fxR = Math.sign(fxR) * limit * 0.75; // traction control
@@ -270,7 +292,7 @@ export class Vehicle {
     const vLongF = vf * Math.cos(delta) + sLat * Math.sin(delta);
     const vLatF = -vf * Math.sin(delta) + sLat * Math.cos(delta);
     const aF = Math.atan2(vLatF, Math.max(Math.abs(vLongF), 3));
-    const fyF = -muF * nF * Math.sin(1.3 * Math.atan(10 * aF)) * (1 - c.brake * 0.18);
+    const fyF = -muF * nF * Math.sin(1.3 * Math.atan(10 * aF)) * (1 - c.brake * 0.18) * Math.sqrt(1 - usageF * usageF * 0.55);
 
     // rear axle
     const vLatR = vs + AXLE_R * this.r;
@@ -280,16 +302,16 @@ export class Vehicle {
     else gripR *= Math.sqrt(Math.max(0.6, 1 - usage * usage * 0.5));
     if (c.handbrake) gripR *= drift ? 0.36 : 0.72;
     gripR *= 1 - c.brake * 0.12;
-    const shape = drift ? 1.42 : 1.25;
+    const shape = drift ? spec.driftShape : 1.25;
     const fyR = -gripR * Math.sin(shape * Math.atan((drift ? 8.5 : 11) * aR));
 
-    const sideF = fyF * Math.cos(delta);
-    const longF = -fyF * Math.sin(delta);
+    const sideF = fyF * Math.cos(delta) + fxF * Math.sin(delta);
+    const longF = -fyF * Math.sin(delta) + fxF * Math.cos(delta);
 
     // slope gravity (positive pitch = nose up)
     const gF = -G * Math.sin(this.slopePitch);
     const gS = G * Math.sin(this.slopeRoll);
-    const drag = 0.42 * vf * Math.abs(vf);
+    const drag = spec.drag * vf * Math.abs(vf);
     const af = (fxR + longF - drag) / MASS + gF;
     let as = (sideF + fyR) / MASS + gS;
 
@@ -301,7 +323,7 @@ export class Vehicle {
     this.r += dr * dt;
 
     // ---------------- brakes as static friction ----------------
-    let brakeDecel = c.brake * 10.5 + 0.12;
+    let brakeDecel = c.brake * spec.brake + 0.12;
     if (c.handbrake) brakeDecel += drift ? 3.2 : 6;
     if (parkLock) brakeDecel += 12;
     const bd = brakeDecel * dt;
@@ -339,15 +361,17 @@ export class Vehicle {
     const burn = drift && spin > 0.05 && c.throttle > 0.5 && speed < 16 ? clamp(spin * 2, 0, 1) : 0;
     this.rearSlip = Math.max(sliding, lock, burn);
     this.frontSlip = speed > 4 ? clamp((Math.abs(aF) - 0.2) * 3, 0, 1) : 0;
-    this.wheelSpinF += (vLongF / WHEEL_R) * dt;
+    const burnF = front > 0.9 && c.throttle > 0.8 && speed < 6 && Math.abs(driveForce) > limitF * 0.72 ? 1 : 0;
+    this.wheelSpinF += (vLongF / WHEEL_R + burnF * 14 * Math.sign(driveForce)) * dt;
     this.wheelSpinR += (c.handbrake ? 0 : vf / WHEEL_R + burn * 40 * Math.sign(driveForce)) * dt;
   }
 
   private suspension(dt: number, s: Settings) {
-    const w = 9 * Math.sqrt(s.stiffness);
+    const k = s.stiffness * this.spec.stiffness;
+    const w = 9 * Math.sqrt(k) * Math.pow(1420 / this.spec.mass, 0.25);
     const z = 0.42;
-    const tRoll = clamp((this.accS * 0.0075) / s.stiffness, -0.09, 0.09);
-    const tPitch = clamp((this.accF * 0.0048) / s.stiffness, -0.06, 0.06);
+    const tRoll = clamp((this.accS * 0.0075) / k, -0.09, 0.09);
+    const tPitch = clamp((this.accF * 0.0048) / k, -0.06, 0.06);
     const n = Math.ceil(dt / 0.008);
     const h = dt / n;
     for (let i = 0; i < n; i++) {

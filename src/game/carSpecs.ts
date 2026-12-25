@@ -1,0 +1,84 @@
+/** Per-car physics, gearbox and engine-sound data. */
+import type { CarId } from "./settings";
+
+export interface SoundProfile {
+  cylinders: number;
+  /** gains of the 1/4, 1/2, 1x and 2x firing-order voices */
+  voices: [number, number, number, number];
+  /** harmonic roll-off of the oscillator wave: bigger = softer */
+  rolloff: number;
+  cutoff: number; // Hz at idle
+  cutoffRpm: number; // Hz per rpm
+  cutoffThrottle: number; // Hz at full throttle
+  resonance: number;
+  intake: number;
+  exhaust: number;
+  lope: number; // uneven idle burble 0..1
+}
+
+export interface CarSpec {
+  name: string;
+  note: string;
+  mass: number;
+  inertia: number;
+  torque: number; // Nm, peak
+  turbo: boolean; // flat torque plateau
+  redline: number;
+  idle: number;
+  auto: number[]; // forward ratios of the automatic
+  manual: number[]; // forward ratios of the manual
+  reverse: number;
+  final: number;
+  /** fraction of the drive torque sent to the front axle */
+  frontGrip: number;
+  frontDrift: number;
+  stiffness: number; // multiplies the garage slider
+  muF: number;
+  muR: number;
+  muRDrift: number;
+  driftShape: number;
+  drag: number;
+  brake: number; // m/s² at full pedal
+  dialMax: number; // tachometer, x1000
+  sound: SoundProfile;
+}
+
+const ferrariSound: SoundProfile = { cylinders: 8, voices: [0.08, 0.3, 0.6, 0.28], rolloff: 1.35, cutoff: 500, cutoffRpm: 0.42, cutoffThrottle: 2200, resonance: 2.2, intake: 0.55, exhaust: 0.35, lope: 0.05 };
+
+export const CAR_SPECS: Record<CarId, CarSpec> = {
+  ferrari: {
+    name: "Ferrari 458 Italia", note: "V8 · 570 л.с.",
+    mass: 1420, inertia: 2350, torque: 430, turbo: false, redline: 8200, idle: 850,
+    auto: [3.15, 2.18, 1.66, 1.3, 1.05, 0.86], manual: [3.15, 2.18, 1.66, 1.3, 1.05], reverse: 3.0, final: 3.7,
+    frontGrip: 0, frontDrift: 0, stiffness: 1.15, muF: 1.28, muR: 1.42, muRDrift: 1.02, driftShape: 1.42, drag: 0.42, brake: 10.5, dialMax: 9,
+    sound: ferrariSound,
+  },
+  priora: {
+    name: "Lada Priora", note: "ВАЗ-2170 · 1.6 · 106 л.с.",
+    mass: 1160, inertia: 1750, torque: 172, turbo: false, redline: 6500, idle: 820,
+    auto: [2.85, 1.55, 1.0, 0.7], manual: [3.64, 1.95, 1.36, 0.94, 0.78], reverse: 3.5, final: 3.9,
+    frontGrip: 1, frontDrift: 0, stiffness: 0.85, muF: 1.18, muR: 1.3, muRDrift: 0.9, driftShape: 1.38, drag: 0.46, brake: 9.4, dialMax: 8,
+    sound: { cylinders: 4, voices: [0, 0.22, 0.62, 0.16], rolloff: 1.7, cutoff: 320, cutoffRpm: 0.24, cutoffThrottle: 1300, resonance: 1.4, intake: 0.4, exhaust: 0.45, lope: 0.08 },
+  },
+  m5: {
+    name: "BMW M5 F90", note: "V8 4.4 Turbo · 600 л.с.",
+    mass: 1940, inertia: 3650, torque: 750, turbo: true, redline: 7200, idle: 700,
+    auto: [5.0, 3.2, 2.14, 1.72, 1.31, 1.0, 0.82, 0.64], manual: [4.11, 2.32, 1.54, 1.18, 1.0, 0.85], reverse: 3.4, final: 3.15,
+    frontGrip: 0.38, frontDrift: 0, stiffness: 1.35, muF: 1.3, muR: 1.42, muRDrift: 0.96, driftShape: 1.34, drag: 0.6, brake: 11, dialMax: 8,
+    sound: { cylinders: 8, voices: [0.42, 0.55, 0.42, 0.08], rolloff: 1.75, cutoff: 230, cutoffRpm: 0.2, cutoffThrottle: 1150, resonance: 2.6, intake: 0.35, exhaust: 0.8, lope: 0.22 },
+  },
+  cls63: {
+    name: "Mercedes-AMG CLS 63", note: "V8 Biturbo · 585 л.с.",
+    mass: 1870, inertia: 3500, torque: 780, turbo: true, redline: 6600, idle: 650,
+    auto: [4.38, 2.86, 1.92, 1.37, 1.0, 0.82, 0.73], manual: [3.9, 2.3, 1.55, 1.16, 0.94, 0.79], reverse: 3.4, final: 2.95,
+    frontGrip: 0, frontDrift: 0, stiffness: 1.1, muF: 1.27, muR: 1.52, muRDrift: 0.91, driftShape: 1.3, drag: 0.63, brake: 10.6, dialMax: 8,
+    sound: { cylinders: 8, voices: [0.5, 0.62, 0.34, 0.05], rolloff: 1.45, cutoff: 190, cutoffRpm: 0.17, cutoffThrottle: 950, resonance: 4, intake: 0.28, exhaust: 0.95, lope: 0.42 },
+  },
+  concept: {
+    name: "GT Concept", note: "Khronos · 11 МБ",
+    mass: 1480, inertia: 2450, torque: 470, turbo: false, redline: 8000, idle: 850,
+    auto: [3.15, 2.18, 1.66, 1.3, 1.05, 0.86], manual: [3.15, 2.18, 1.66, 1.3, 1.05], reverse: 3.0, final: 3.6,
+    frontGrip: 0, frontDrift: 0, stiffness: 1.1, muF: 1.28, muR: 1.42, muRDrift: 1.02, driftShape: 1.42, drag: 0.42, brake: 10.5, dialMax: 9,
+    sound: { ...ferrariSound, cutoff: 380, cutoffRpm: 0.34 },
+  },
+};

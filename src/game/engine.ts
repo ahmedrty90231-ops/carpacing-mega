@@ -2,13 +2,15 @@
 import * as THREE from "three";
 import { CarAudio } from "./audio";
 import { createCar, lookOf, proceduralCar, type CarVisual, type LampState } from "./cars";
+import { CAR_SPECS } from "./carSpecs";
+import { hudLayout } from "./hudLayout";
 import { box, circle, carParts, hitTest, rayCast, type Box, type Collider } from "./collision";
 import { Skids, Smoke } from "./effects";
 import { keys, resetInput, touchInput } from "./input";
 import { MISSIONS, type Mission } from "./missions";
 import { FLAG, Net, type PlayerInfo, type Snapshot } from "./net";
 import { AXLE_F, AXLE_R, Vehicle, WHEELBASE, type Selector } from "./physics";
-import { getSettings, setSettings, subscribeSettings, type MapId, type Settings } from "./settings";
+import { getSettings, isCarId, setSettings, subscribeSettings, type MapId, type Settings } from "./settings";
 import { ceilingAt, heightAt, SPAWNS, textSprite, World } from "./world";
 
 export type Mode = "menu" | "drive" | "garage";
@@ -50,7 +52,7 @@ export interface Hud {
   mission: MissionState | null;
   toast: { id: number; text: string } | null;
   loading: number; // 0..1, 1 = ready
-  room: { role: "host" | "client" | null; code: string; players: PlayerInfo[] };
+  room: { role: "host" | "client" | null; code: string; players: PlayerInfo[]; status: "online" | "reconnecting" };
   chat: { id: number; name: string; text: string }[];
   fps: number;
 }
@@ -114,6 +116,7 @@ export class Engine {
   private userYaw = 0;
   private userPitch = 0.26;
   private camDist = 7.2;
+  private camAvoid = 0;
   private lastDrag = -10;
   private pointers = new Map<number, { x: number; y: number }>();
 
@@ -224,6 +227,7 @@ export class Engine {
         this.clearRemotes();
         this.notify(reason);
       },
+      onStatus: (text) => this.notify(text),
       hostPose: () => [this.v.x, this.v.y, this.v.z, this.v.h],
       room: () => ({ time: this.settings.time, map: this.settings.map }),
     });
@@ -233,6 +237,7 @@ export class Engine {
     this.applyQuality();
     this.world.setTime(this.settings.time);
     this.audio.volume = this.settings.volume;
+    this.applySpec();
     const sp = SPAWNS[this.settings.map];
     this.v.place(sp.x, sp.y, sp.z, sp.h);
     this.camYaw = sp.h;
@@ -278,7 +283,7 @@ export class Engine {
   }
 
   shift(dir: 1 | -1) {
-    if (this.settings.transmission === "manual") this.setGear(clamp(this.v.gear + dir, -1, 5));
+    if (this.settings.transmission === "manual") this.setGear(clamp(this.v.gear + dir, -1, this.v.spec.manual.length));
     else {
       const order: Selector[] = ["P", "R", "N", "D"];
       this.setSelector(order[clamp(order.indexOf(this.v.selector) + dir, 0, 3)]);
@@ -383,7 +388,7 @@ export class Engine {
   // ------------------------------------------------------------- multiplayer
   private me() {
     const s = this.settings;
-    return { name: s.nickname.trim().slice(0, 18) || "Водитель", car: s.car, paint: s.paint, rim: s.rim, tint: s.tint };
+    return { name: s.nickname.trim().slice(0, 18) || "Водитель", car: s.car, paint: s.paint, rim: s.rim, tint: s.tint, roof: s.roof, antichrome: s.antichrome };
   }
 
   async hostRoom() {
@@ -428,7 +433,8 @@ export class Engine {
     this.scene.add(label);
     const r: Remote = { info, visual: null, label, buf: [], cur: null, removed: false };
     this.remotes.set(info.id, r);
-    void createCar(info.car === "concept" ? "concept" : "ferrari", { paint: info.paint, rim: info.rim, tint: info.tint }).then((v) => {
+    const look = { paint: info.paint, rim: info.rim, tint: info.tint, roof: info.roof ?? "coupe", antichrome: !!info.antichrome };
+    void createCar(isCarId(info.car) ? info.car : "ferrari", look).then((v) => {
       if (r.removed || this.disposed) return v.dispose();
       r.visual = v;
       v.root.visible = false;
@@ -633,7 +639,7 @@ export class Engine {
           this.resetCar();
           break;
         default:
-          if (manual && /^Digit[1-5]$/.test(e.code)) this.setGear(Number(e.code.slice(5)));
+          if (manual && /^Digit[1-6]$/.test(e.code) && Number(e.code.slice(5)) <= this.v.spec.manual.length) this.setGear(Number(e.code.slice(5)));
       }
     });
     on<KeyboardEvent>(window, "keyup", (e) => keys.delete(e.code));
@@ -686,9 +692,12 @@ export class Engine {
     if (s.quality !== prev.quality) this.applyQuality();
     if (s.time !== prev.time) this.world.setTime(s.time);
     if (s.volume !== prev.volume) this.audio.setVolume(s.volume);
-    if (s.car !== prev.car) void this.loadCar();
-    else if (s.paint !== prev.paint || s.rim !== prev.rim || s.tint !== prev.tint) this.car?.setLook(lookOf(s));
-    if (s.car !== prev.car || s.paint !== prev.paint || s.rim !== prev.rim || s.tint !== prev.tint || s.nickname !== prev.nickname) {
+    const looks = s.paint !== prev.paint || s.rim !== prev.rim || s.tint !== prev.tint || s.roof !== prev.roof || s.antichrome !== prev.antichrome;
+    if (s.car !== prev.car) {
+      this.applySpec();
+      void this.loadCar();
+    } else if (looks) this.car?.setLook(lookOf(s));
+    if (s.car !== prev.car || looks || s.nickname !== prev.nickname) {
       if (this.net.role) this.net.sendLook(this.me());
     }
     if (this.net.role === "host" && (s.time !== prev.time || s.map !== prev.map)) {
@@ -696,7 +705,7 @@ export class Engine {
     }
     if (s.transmission !== prev.transmission) {
       const v = this.v;
-      if (s.transmission === "manual") v.gear = v.selector === "D" ? Math.min(5, v.autoGear) : v.selector === "R" ? -1 : 0;
+      if (s.transmission === "manual") v.gear = v.selector === "D" ? Math.min(v.spec.manual.length, v.autoGear) : v.selector === "R" ? -1 : 0;
       else {
         v.selector = v.gear > 0 ? "D" : v.gear < 0 ? "R" : v.speed < 0.5 ? "P" : "N";
         v.autoGear = Math.max(1, v.gear);
@@ -705,6 +714,12 @@ export class Engine {
       this.notify(s.transmission === "manual" ? "МКПП: сцепление — Shift / левая педаль" : "АКПП включена");
     }
     if (s.drift !== prev.drift) this.notify(s.drift ? "Drift Mode: стабилизация отключена" : "Grip Mode: максимальное сцепление");
+  }
+
+  private applySpec() {
+    const spec = CAR_SPECS[this.settings.car];
+    this.v.setSpec(spec);
+    this.audio.setProfile(spec.sound);
   }
 
   private async loadCar() {
@@ -1151,7 +1166,7 @@ export class Engine {
         this.camYaw = lerpAngle(this.camYaw, heading, Math.min(1, dt * (this.settings.drift ? 3 : 4.5)));
       } else if (this.time - this.lastDrag > 3) this.userYaw += dt * 0.12;
 
-      const yaw = this.camYaw + this.userYaw;
+      const wanted = this.camYaw + this.userYaw;
       const ceil = ceilingAt(v.x, v.z, v.y);
       const narrow = cam.aspect < 1 ? 1.35 : 1;
       let dist = this.camDist * narrow;
@@ -1160,15 +1175,46 @@ export class Engine {
       let horiz = Math.cos(this.userPitch) * dist;
       let cy = target.y + Math.sin(this.userPitch) * dist + 0.25;
       if (ceil !== Infinity) cy = Math.min(cy, ceil - 0.2);
-      // keep the camera in front of walls
-      const dx = Math.sin(yaw);
-      const dz = Math.cos(yaw);
-      for (const c of this.world.colliders) {
-        if (c.type !== "box" || c.y1 - c.y0 < 0.9) continue;
-        const t = rayCast(v.x, v.z, dx, dz, Math.max(v.y + 0.9, Math.min(cy, c.y1 + 0.05)), c);
-        if (t > 0 && t < horiz && cy < c.y1 + 0.3) horiz = Math.max(2.2, t - 0.25);
+
+      // Never closer than MIN_CAM to the car: swing aside or climb over obstacles instead
+      // of being pushed into the boot.
+      const MIN_CAM = 4.4;
+      const GAP = 0.35;
+      const clear = (yaw: number) => {
+        let free = Infinity;
+        const dx = Math.sin(yaw);
+        const dz = Math.cos(yaw);
+        for (const c of this.world.colliders) {
+          if (c.type !== "box" || c.y1 - c.y0 < 0.9 || cy > c.y1 + 0.35 || c.y1 < v.y + 0.5 || c.y0 > cy) continue;
+          free = Math.min(free, rayCast(v.x, v.z, dx, dz, clamp(cy, c.y0, c.y1), c) - GAP);
+        }
+        return free;
+      };
+      const need = Math.min(horiz, MIN_CAM);
+      let avoid = 0;
+      if (clear(wanted) < need) {
+        search: for (let step = 0.2; step <= Math.PI; step += 0.2) {
+          for (const sign of [1, -1]) {
+            if (clear(wanted + step * sign) >= need) {
+              avoid = step * sign;
+              break search;
+            }
+          }
+        }
       }
-      cam.position.set(v.x + dx * horiz, cy, v.z + dz * horiz);
+      this.camAvoid = lerpAngle(this.camAvoid, avoid, Math.min(1, dt * 7));
+      const yaw = wanted + this.camAvoid;
+      const free = clear(yaw);
+      if (free < horiz) horiz = Math.max(Math.min(free, horiz), 1.6);
+      if (horiz < MIN_CAM) {
+        // still boxed in (or mid-swing): rise to keep the distance
+        cy = Math.max(cy, target.y + Math.sqrt(MIN_CAM * MIN_CAM - horiz * horiz));
+        if (ceil !== Infinity && cy > ceil - 0.2) {
+          cy = ceil - 0.2;
+          horiz = Math.max(horiz, Math.sqrt(Math.max(0, MIN_CAM * MIN_CAM - (cy - target.y) ** 2)));
+        }
+      }
+      cam.position.set(v.x + Math.sin(yaw) * horiz, Math.max(cy, v.y + 0.9), v.z + Math.cos(yaw) * horiz);
       cam.lookAt(target);
       cam.near = 0.2;
     } else if (mode === 1) {
@@ -1265,11 +1311,12 @@ export class Engine {
     const mw = clamp(W * 0.24, 150, 360);
     const sw = clamp(W * 0.17, 110, 260);
     const small = H < 500;
+    const screen = hudLayout({ width: W, height: H, touch: this.settings.touch, manual: this.settings.transmission === "manual", camera: this.camMode }).pip;
     const rects = [
       [W / 2, H - (small ? 40 : 56) - (mw * 0.31) / 2, mw, mw * 0.31],
       [12 + sw / 2, H * 0.6, sw, sw * 0.625],
       [W - 12 - sw / 2, H * 0.6, sw, sw * 0.625],
-      cockpit ? [W / 2, H - (small ? 46 : 64) - mw * 0.31 - (mw * 0.36) / 2 - 8, mw * 0.6, mw * 0.36] : [W / 2, H - (small ? 44 : 64) - (mw * 0.6) / 2, mw, mw * 0.6],
+      [W / 2, H - screen.top - screen.height / 2, screen.width, screen.height],
     ];
 
     const mirrorCams: [THREE.Vector3, number, number][] = [
@@ -1334,7 +1381,7 @@ export class Engine {
       mission: this.mission ? { ...this.mission } : null,
       toast: this.toast,
       loading: this.loading,
-      room: { role: this.net.role, code: this.net.code, players: [...this.net.players.values()] },
+      room: { role: this.net.role, code: this.net.code, players: [...this.net.players.values()], status: this.net.status },
       chat: this.chat,
       fps: Math.round(this.fps),
     };
@@ -1346,7 +1393,7 @@ export class Engine {
     cancelAnimationFrame(this.raf);
     this.unsub();
     this.cleanup.forEach((f) => f());
-    this.net.close();
+    this.net.dispose();
     this.audio.dispose();
     this.views.forEach((v) => v.rt.dispose());
     this.renderer.dispose();
