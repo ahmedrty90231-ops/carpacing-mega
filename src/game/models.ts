@@ -166,6 +166,60 @@ function addMerged(parent: THREE.Object3D, items: Item[]) {
   });
 }
 
+/**
+ * The Priora file ships its instrument cluster without a texture (a flat grey plate) and with
+ * near-black plastics, so nothing on the dashboard can be read. Restore the gauge atlas, give
+ * the printed panels a little own light and separate the plastics by tone.
+ */
+function fixPrioraCabin(materials: THREE.MeshPhysicalMaterial[]) {
+  const byName = new Map(materials.map((m) => [m.name, m]));
+  const printed = (name: string, map: THREE.Texture | null, glow: number) => {
+    const m = byName.get(name);
+    if (!m || !map) return;
+    map.anisotropy = 8;
+    m.map = map;
+    m.color.set(0xffffff);
+    m.emissive.set(0xffffff);
+    m.emissiveMap = map;
+    m.emissiveIntensity = glow;
+    m.roughness = 0.45;
+    m.needsUpdate = true;
+  };
+  const gauges = byName.get("priora_prib2")?.map ?? null;
+  printed("priora_prib_1", gauges, 1.1);
+  for (const name of ["priora_prib2", "priora_salon1", "priora_salon2", "priora_misc"]) printed(name, byName.get(name)?.map ?? null, 0.3);
+  // the console frame samples navy corners of its atlas and came out violet: neutralise the
+  // dim blue texels, keep the bright radio display as it is
+  const console_ = byName.get("priora_salon2");
+  if (console_) {
+    const neutral = (v: string) => `${v}.rgb = mix(vec3(dot(${v}.rgb, vec3(0.3, 0.6, 0.1))) * 0.8, ${v}.rgb, smoothstep(0.22, 0.45, ${v}.b));`;
+    console_.onBeforeCompile = (shader) => {
+      shader.fragmentShader = shader.fragmentShader
+        .replace("#include <map_fragment>", `#include <map_fragment>\n${neutral("diffuseColor")}`)
+        .replace("#include <emissivemap_fragment>", `#include <emissivemap_fragment>\ntotalEmissiveRadiance = mix(vec3(dot(totalEmissiveRadiance, vec3(0.3, 0.6, 0.1))), totalEmissiveRadiance, smoothstep(0.05, 0.15, totalEmissiveRadiance.b));`);
+    };
+    console_.customProgramCacheKey = () => "priora-console";
+  }
+  const tone = (name: string, color: number, roughness: number) => {
+    const m = byName.get(name);
+    if (!m) return;
+    m.color.set(color);
+    m.roughness = roughness;
+  };
+  tone("priora_leather1_1.001", 0x2a2d32, 0.82); // dash top
+  tone("priora_tor", 0x4a4f57, 0.55); // console frame
+  tone("priora_tor.001", 0x26292e, 0.5); // wheel rim
+  tone("priora_leather1_1", 0x1c1d20, 0.6);
+  tone("priora_misc_1", 0x8d949e, 0.35);
+  tone("priora_prib2_1", 0x07131a, 0.12);
+  const needle = byName.get("priora_salon11");
+  if (needle) {
+    needle.color.set(0xff3b1f);
+    needle.emissive.set(0xff2a0c);
+    needle.emissiveIntensity = 1.4;
+  }
+}
+
 export async function loadDetailed(id: DetailedId, loader: GLTFLoader, onProgress?: (p: number) => void) {
   const def = MODEL_DEFS[id];
   const gltf = await loader.loadAsync(`${import.meta.env.BASE_URL}models/${def.file}`, (e) => onProgress?.(Math.min(1, e.loaded / (e.total || def.bytes))));
@@ -175,6 +229,7 @@ export async function loadDetailed(id: DetailedId, loader: GLTFLoader, onProgres
   scene.traverse((o) => {
     if ((o as THREE.Mesh).isMesh) meshes.push(o as THREE.Mesh);
   });
+  if (id === "priora") fixPrioraCabin(meshes.map((m) => m.material as THREE.MeshPhysicalMaterial));
   const infos = meshes.map((m) => def.classify(`${m.parent?.name ?? ""} ${m.name}`, (m.material as THREE.Material).name));
 
   // ---------------- fit: heading, scale and origin from the four tyres ----------------
@@ -285,7 +340,7 @@ export async function loadDetailed(id: DetailedId, loader: GLTFLoader, onProgres
     addMerged(wheel, steering);
     wheel.userData.radius = (box.max.x - box.min.x) / 2;
     chassis.add(wheel);
-    eye = [centre.x, THREE.MathUtils.clamp(centre.y + 0.35, 1.05, 1.19), centre.z + 0.5];
+    eye = [centre.x, THREE.MathUtils.clamp(centre.y + 0.33, 1.04, 1.11), centre.z + 0.5];
   }
   addMerged(chassis, body);
 

@@ -1,5 +1,6 @@
-import { CAR_LIST } from "../game/cars";
-import { DEFAULT_PAINT, selectCar, setSettings, type Settings } from "../game/settings";
+import { useState } from "react";
+import type { Engine, GarageFocus } from "../game/engine";
+import { DEFAULT_PAINT, setSettings, type Settings } from "../game/settings";
 import { Label, Segmented, Slider } from "./controls";
 
 const PAINTS = [...Object.values(DEFAULT_PAINT), "#d9a50b", "#f0efea", "#141518", "#8d9197", "#173a6b", "#0e4a36", "#6a1f3a", "#b9621c", "#4b5563"];
@@ -22,25 +23,35 @@ function Swatches({ colors, value, onPick, fallback }: { colors: string[]; value
   );
 }
 
-export default function Garage({ settings, loading, onBack, onDrive }: { settings: Settings; loading: number; onBack: () => void; onDrive: () => void }) {
+const FOCUS: [GarageFocus, string][] = [
+  ["body", "Кузов"],
+  ["wheels", "Диски"],
+  ["lights", "Фары"],
+  ["interior", "Салон"],
+];
+
+/** Right-hand tuning panel; the car stops on a lit pad behind it. */
+export default function Garage({ engine, settings }: { engine: Engine; settings: Settings }) {
+  const [focus, setFocus] = useState<GarageFocus>("body");
   return (
-    <div className="pointer-events-none absolute inset-0 flex justify-end p-2 sm:p-4">
-      <div className="glass pointer-events-auto flex max-h-full w-[min(20rem,62vw)] flex-col rounded-2xl">
-        <div className="flex items-center justify-between px-4 pt-3">
-          <div className="text-lg font-bold">Гараж</div>
-          <button className="btn h-8 px-3 text-xs" onClick={onBack}>← Меню</button>
-        </div>
+    <>
+      <div className="pointer-events-auto absolute bottom-0 left-0 flex gap-1">
+        {FOCUS.map(([id, label]) => (
+          <button
+            key={id}
+            data-focus={id}
+            className={`btn glass h-9 px-3 text-xs short:h-8 ${focus === id ? "btn-on" : ""}`}
+            onClick={() => {
+              setFocus(id);
+              engine.focusGarage(id);
+            }}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+      <div className="glass pointer-events-auto absolute top-0 right-0 flex max-h-full w-[min(19rem,46vw)] flex-col rounded-2xl portrait:w-[60vw]">
         <div className="pan-y min-h-0 flex-1 px-4 pb-3">
-          <Label>Автомобиль</Label>
-          <div className="grid grid-cols-1 gap-1 sm:grid-cols-2">
-            {CAR_LIST.map((c) => (
-              <button key={c.id} className={`btn flex-col !gap-0 py-1.5 text-xs ${settings.car === c.id ? "btn-on" : ""}`} onClick={() => selectCar(c.id)}>
-                {c.name}
-                <span className="text-[10px] font-normal opacity-70">{c.note}</span>
-              </button>
-            ))}
-          </div>
-          {loading < 1 && <div className="mt-1 text-xs">Загрузка модели… {Math.round(loading * 100)}%</div>}
           {settings.car === "ferrari" && (
             <>
               <Label>Крыша Ferrari</Label>
@@ -66,9 +77,8 @@ export default function Garage({ settings, loading, onBack, onDrive }: { setting
           <Slider label="Жёсткость подвески" value={settings.stiffness} min={0.5} max={2} step={0.1} onChange={(stiffness) => setSettings({ stiffness })} fmt={(v) => `${v.toFixed(1)}×`} />
           <Slider label={settings.car === "priora" ? "Клиренс (занижение)" : "Клиренс"} value={settings.rideHeight} min={settings.car === "priora" ? -0.12 : -0.06} max={0.08} step={0.01} onChange={(rideHeight) => setSettings({ rideHeight })} fmt={(v) => `${v > 0 ? "+" : ""}${Math.round(v * 100)} см`} />
           <Slider label="Развал колёс" value={settings.camber} min={0} max={settings.car === "priora" ? 12 : 9} step={0.5} onChange={(camber) => setSettings({ camber })} fmt={(v) => `−${v}°`} />
-          <button className="btn btn-on mt-3 h-11 w-full" onClick={onDrive}>Выехать</button>
         </div>
       </div>
-    </div>
+    </>
   );
 }

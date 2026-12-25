@@ -300,6 +300,8 @@ export interface Pose {
   heave: number;
   rideHeight: number;
   camber: number;
+  /** frame time, drives the driver's hand animation */
+  dt: number;
 }
 
 export interface LampState {
@@ -501,7 +503,7 @@ export class CarVisual {
 
   /** Clearer glass when looking out from the driver seat; the driver's head is hidden there. */
   setCockpit(inside: boolean) {
-    if (this.driver) this.driver.head.visible = !inside;
+    this.driver?.setCockpit(inside);
     this.glassMat.opacity = inside ? 0.05 + this.tintValue * 0.25 : 0.16 + this.tintValue * 0.75;
   }
 
@@ -547,7 +549,7 @@ export class CarVisual {
       const q = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), this.steeringSign * p.steer * ((450 * Math.PI) / 180));
       this.steeringWheel.quaternion.copy(this.steeringBase).multiply(q);
     }
-    this.driver?.update(p.steer * ((450 * Math.PI) / 180), p.steer);
+    this.driver?.update(p.steer * ((450 * Math.PI) / 180), p.steer, p.dt);
   }
 
   setLamps(s: LampState, night: boolean) {

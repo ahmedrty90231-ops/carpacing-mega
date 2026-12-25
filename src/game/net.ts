@@ -99,6 +99,28 @@ export interface NetHandlers {
   room: () => { time: TimeOfDay; map: MapId };
 }
 
+/** Can any of the public brokers be reached? Used by the status dot in the menu. */
+export async function probeBroker(): Promise<boolean> {
+  for (const url of BROKERS) {
+    const ok = await new Promise<boolean>((resolve) => {
+      const client = mqtt.connect(url, { clientId: "gp_probe_" + randomId(), clean: true, reconnectPeriod: 0, connectTimeout: BROKER_TIMEOUT });
+      let done = false;
+      const finish = (v: boolean) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        client.end(true);
+        resolve(v);
+      };
+      const timer = setTimeout(() => finish(false), BROKER_TIMEOUT);
+      client.on("connect", () => finish(true));
+      client.on("error", () => finish(false));
+    });
+    if (ok) return true;
+  }
+  return false;
+}
+
 export class Net {
   role: "host" | "client" | null = null;
   code = "";

@@ -7,7 +7,8 @@ export const CAR_IDS: CarId[] = ["ferrari", "priora", "m5", "cls63", "concept"];
 export const isCarId = (v: unknown): v is CarId => CAR_IDS.includes(v as CarId);
 export type RoofType = "coupe" | "cabrio";
 export type Transmission = "auto" | "manual";
-export type MapId = "mall" | "drift" | "garage";
+export type MapId = "mall" | "drift" | "garage" | "embankment" | "port" | "center";
+const MAP_IDS: MapId[] = ["mall", "drift", "garage", "embankment", "port", "center"];
 export type ControlScheme = "wheel" | "arrows";
 
 /** Factory body colour of every car. */
@@ -85,6 +86,7 @@ function load(): Settings {
       const saved: Settings = { ...DEFAULTS, ...stored };
       if (!isCarId(saved.car)) saved.car = DEFAULTS.car;
       if (saved.controls !== "arrows") saved.controls = "wheel";
+      if (!MAP_IDS.includes(saved.map)) saved.map = "mall";
       if (!stored.paints) {
         // saves from before per-car colours: keep a custom colour, replace the old shared default
         const custom = stored.paint && stored.paint !== "#a3121a";

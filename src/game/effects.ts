@@ -20,14 +20,15 @@ function puffTexture() {
 }
 
 /** seconds a puff stays alive */
-const LIFE = 1.4;
+const LIFE = 2.1;
 
 export class Smoke {
   private n: number;
   private pos: Float32Array;
-  private data: Float32Array; // size, alpha
+  private data: Float32Array; // size, alpha, rotation
   private vel: Float32Array;
   private age: Float32Array;
+  private phase: Float32Array;
   private head = 0;
   private geo = new THREE.BufferGeometry();
   private mat: THREE.ShaderMaterial;
@@ -36,20 +37,22 @@ export class Smoke {
   constructor(n = 700) {
     this.n = n;
     this.pos = new Float32Array(n * 3);
-    this.data = new Float32Array(n * 2);
+    this.data = new Float32Array(n * 3);
     this.vel = new Float32Array(n * 3);
     this.age = new Float32Array(n).fill(99);
+    this.phase = new Float32Array(n);
     this.geo.setAttribute("position", new THREE.BufferAttribute(this.pos, 3));
-    this.geo.setAttribute("data", new THREE.BufferAttribute(this.data, 2));
+    this.geo.setAttribute("data", new THREE.BufferAttribute(this.data, 3));
     this.mat = new THREE.ShaderMaterial({
       transparent: true,
       depthWrite: false,
       uniforms: { map: { value: puffTexture() }, scale: { value: 500 }, tint: { value: new THREE.Color(0.82, 0.82, 0.84) } },
-      vertexShader: `attribute vec2 data; uniform float scale; varying float vA;
-        void main(){ vec4 mv = modelViewMatrix * vec4(position,1.0); vA = data.y * smoothstep(0.6, 3.0, -mv.z);
-          gl_PointSize = min(data.x * scale / max(-mv.z, 0.1), 210.0); gl_Position = projectionMatrix * mv; }`,
-      fragmentShader: `uniform sampler2D map; uniform vec3 tint; varying float vA;
-        void main(){ float a = texture2D(map, gl_PointCoord).a * vA; if (a < 0.004) discard; gl_FragColor = vec4(tint, a);
+      vertexShader: `attribute vec3 data; uniform float scale; varying float vA; varying float vR;
+        void main(){ vec4 mv = modelViewMatrix * vec4(position,1.0); vA = data.y * smoothstep(0.6, 3.0, -mv.z); vR = data.z;
+          gl_PointSize = min(data.x * scale / max(-mv.z, 0.1), 230.0); gl_Position = projectionMatrix * mv; }`,
+      fragmentShader: `uniform sampler2D map; uniform vec3 tint; varying float vA; varying float vR;
+        void main(){ vec2 q = gl_PointCoord - 0.5; float c = cos(vR), s = sin(vR); q = mat2(c, -s, s, c) * q + 0.5;
+          float a = texture2D(map, q).a * vA; if (a < 0.004) discard; gl_FragColor = vec4(tint, a);
           #include <colorspace_fragment>
         }`,
     });
@@ -63,32 +66,46 @@ export class Smoke {
     (this.mat.uniforms.tint.value as THREE.Color).setRGB(0.82 * brightness, 0.82 * brightness, 0.84 * brightness);
   }
 
-  emit(x: number, y: number, z: number, vx: number, vz: number, strength: number) {
+  /**
+   * @param vx,vz velocity of the car
+   * @param sx,sz velocity of the slide across the car (drags the cloud sideways)
+   */
+  emit(x: number, y: number, z: number, vx: number, vz: number, strength: number, sx = 0, sz = 0) {
     const i = this.head;
     this.head = (this.head + 1) % this.n;
-    this.pos[i * 3] = x + (Math.random() - 0.5) * 0.12;
-    this.pos[i * 3 + 1] = y + 0.1;
-    this.pos[i * 3 + 2] = z + (Math.random() - 0.5) * 0.12;
-    this.vel[i * 3] = vx * 0.12 + (Math.random() - 0.5) * 0.7;
-    this.vel[i * 3 + 1] = 0.3 + Math.random() * 0.5;
-    this.vel[i * 3 + 2] = vz * 0.12 + (Math.random() - 0.5) * 0.7;
+    const around = Math.random() * Math.PI * 2;
+    const r = Math.random() * 0.3;
+    this.pos[i * 3] = x + Math.cos(around) * r;
+    this.pos[i * 3 + 1] = y + 0.08 + Math.random() * 0.3;
+    this.pos[i * 3 + 2] = z + Math.sin(around) * r;
+    const drag = 0.25 + Math.random() * 0.45;
+    this.vel[i * 3] = vx * 0.1 + sx * drag + Math.cos(around) * (0.3 + Math.random() * 0.8);
+    this.vel[i * 3 + 1] = 0.25 + Math.random() * 0.75;
+    this.vel[i * 3 + 2] = vz * 0.1 + sz * drag + Math.sin(around) * (0.3 + Math.random() * 0.8);
     this.age[i] = 0;
-    this.data[i * 2 + 1] = strength * 0.5;
-    this.data[i * 2] = 0.25;
+    this.phase[i] = Math.random() * 100;
+    this.data[i * 3 + 1] = strength * (0.35 + Math.random() * 0.25);
+    this.data[i * 3] = 0.3 + Math.random() * 0.2;
+    this.data[i * 3 + 2] = around;
   }
 
   update(dt: number) {
+    const damp = Math.max(0, 1 - dt * 1.5);
     for (let i = 0; i < this.n; i++) {
       if (this.age[i] > LIFE) {
-        this.data[i * 2 + 1] = 0;
+        this.data[i * 3 + 1] = 0;
         continue;
       }
-      this.age[i] += dt;
+      const t = (this.age[i] += dt);
+      const p = this.phase[i];
+      // curling turbulence
+      this.vel[i * 3] = this.vel[i * 3] * damp + Math.sin(t * 5.3 + p) * 2.6 * dt;
+      this.vel[i * 3 + 1] += Math.sin(t * 4.1 + p * 1.7) * 1.3 * dt;
+      this.vel[i * 3 + 2] = this.vel[i * 3 + 2] * damp + Math.cos(t * 4.7 + p * 0.6) * 2.6 * dt;
       for (let k = 0; k < 3; k++) this.pos[i * 3 + k] += this.vel[i * 3 + k] * dt;
-      this.vel[i * 3] *= 1 - dt * 1.6;
-      this.vel[i * 3 + 2] *= 1 - dt * 1.6;
-      this.data[i * 2] += dt * 0.8;
-      this.data[i * 2 + 1] *= Math.max(0, 1 - dt * 2.4);
+      this.data[i * 3] += dt * (0.55 + (p % 1) * 0.5);
+      this.data[i * 3 + 1] *= Math.max(0, 1 - dt * 1.7);
+      this.data[i * 3 + 2] += dt * ((p % 2) - 1) * 1.4;
     }
     this.geo.attributes.position.needsUpdate = true;
     this.geo.attributes.data.needsUpdate = true;

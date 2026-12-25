@@ -15,11 +15,23 @@ export interface SoundProfile {
   exhaust: number;
   lope: number; // uneven idle burble 0..1
   sub?: number; // sub-bass layer level 0..1
+  /** resonance of the exhaust / cabin: [Hz, boost dB] */
+  formant: [number, number];
+  /** gain of the 4th-order scream voice */
+  scream: number;
+  /** turbo whistle and blow-off 0..1 */
+  whistle: number;
+  /** strength of the overrun pops and bangs 0..1 */
+  pops: number;
 }
 
 export interface CarSpec {
   name: string;
   note: string;
+  /** figures shown on the menu cards */
+  power: number; // hp
+  drive: "FWD" | "RWD" | "AWD";
+  driftScore: number; // 0..10
   mass: number;
   inertia: number;
   torque: number; // Nm, peak
@@ -44,39 +56,39 @@ export interface CarSpec {
   sound: SoundProfile;
 }
 
-const ferrariSound: SoundProfile = { cylinders: 8, voices: [0.08, 0.3, 0.6, 0.28], rolloff: 1.35, cutoff: 500, cutoffRpm: 0.42, cutoffThrottle: 2200, resonance: 2.2, intake: 0.55, exhaust: 0.35, lope: 0.05 };
+const ferrariSound: SoundProfile = { cylinders: 8, voices: [0.02, 0.16, 0.6, 0.42], rolloff: 1.1, cutoff: 650, cutoffRpm: 0.55, cutoffThrottle: 2800, resonance: 2.6, intake: 0.85, exhaust: 0.3, lope: 0.03, formant: [2300, 9], scream: 0.17, whistle: 0, pops: 0.85 };
 
 export const CAR_SPECS: Record<CarId, CarSpec> = {
   ferrari: {
-    name: "Ferrari 458 Italia", note: "V8 · 570 л.с.",
+    name: "Ferrari 458 Italia", note: "V8 · 570 л.с.", power: 570, drive: "RWD", driftScore: 8,
     mass: 1420, inertia: 2350, torque: 430, turbo: false, redline: 8200, idle: 850,
     auto: [3.15, 2.18, 1.66, 1.3, 1.05, 0.86], manual: [3.15, 2.18, 1.66, 1.3, 1.05], reverse: 3.0, final: 3.7,
     frontGrip: 0, frontDrift: 0, stiffness: 1.15, muF: 1.28, muR: 1.42, muRDrift: 1.02, driftShape: 1.42, drag: 0.42, brake: 10.5, dialMax: 9,
     sound: ferrariSound,
   },
   priora: {
-    name: "Lada Priora", note: "ВАЗ-2170 · 1.6 · 106 л.с.",
+    name: "Lada Priora", note: "ВАЗ-2170 · 1.6 · 106 л.с.", power: 106, drive: "FWD", driftScore: 3,
     mass: 1160, inertia: 1750, torque: 172, turbo: false, redline: 6500, idle: 820,
     auto: [2.85, 1.55, 1.0, 0.7], manual: [3.64, 1.95, 1.36, 0.94, 0.78], reverse: 3.5, final: 3.9,
     frontGrip: 1, frontDrift: 0, stiffness: 0.85, muF: 1.18, muR: 1.3, muRDrift: 0.9, driftShape: 1.38, drag: 0.46, brake: 9.4, dialMax: 8,
-    sound: { cylinders: 4, voices: [0, 0.22, 0.62, 0.16], rolloff: 1.7, cutoff: 320, cutoffRpm: 0.24, cutoffThrottle: 1300, resonance: 1.4, intake: 0.4, exhaust: 0.45, lope: 0.08 },
+    sound: { cylinders: 4, voices: [0, 0.22, 0.62, 0.16], rolloff: 1.7, cutoff: 280, cutoffRpm: 0.22, cutoffThrottle: 950, resonance: 1.2, intake: 0.6, exhaust: 0.35, lope: 0.14, formant: [1050, 10], scream: 0.03, whistle: 0, pops: 0.25 },
   },
   m5: {
-    name: "BMW M5 F90", note: "V8 4.4 Turbo · 600 л.с.",
+    name: "BMW M5 F90", note: "V8 4.4 Turbo · 600 л.с.", power: 600, drive: "AWD", driftScore: 7,
     mass: 1940, inertia: 3650, torque: 750, turbo: true, redline: 7200, idle: 700,
     auto: [5.0, 3.2, 2.14, 1.72, 1.31, 1.0, 0.82, 0.64], manual: [4.11, 2.32, 1.54, 1.18, 1.0, 0.85], reverse: 3.4, final: 3.15,
     frontGrip: 0.38, frontDrift: 0, stiffness: 1.35, muF: 1.3, muR: 1.42, muRDrift: 0.96, driftShape: 1.34, drag: 0.6, brake: 11, dialMax: 8,
-    sound: { cylinders: 8, voices: [0.42, 0.55, 0.42, 0.08], rolloff: 1.75, cutoff: 230, cutoffRpm: 0.2, cutoffThrottle: 1150, resonance: 2.6, intake: 0.35, exhaust: 0.8, lope: 0.22, sub: 0.85 },
+    sound: { cylinders: 8, voices: [0.42, 0.55, 0.42, 0.08], rolloff: 1.75, cutoff: 250, cutoffRpm: 0.24, cutoffThrottle: 1400, resonance: 2.6, intake: 0.5, exhaust: 0.85, lope: 0.18, sub: 0.85, formant: [420, 7], scream: 0.04, whistle: 0.8, pops: 0.75 },
   },
   cls63: {
-    name: "Mercedes-AMG CLS 63", note: "V8 Biturbo · 585 л.с.",
+    name: "Mercedes-AMG CLS 63", note: "V8 Biturbo · 585 л.с.", power: 585, drive: "RWD", driftScore: 10,
     mass: 1870, inertia: 3500, torque: 780, turbo: true, redline: 6600, idle: 650,
     auto: [4.38, 2.86, 1.92, 1.37, 1.0, 0.82, 0.73], manual: [3.9, 2.3, 1.55, 1.16, 0.94, 0.79], reverse: 3.4, final: 2.95,
     frontGrip: 0, frontDrift: 0, stiffness: 1.1, muF: 1.27, muR: 1.52, muRDrift: 0.91, driftShape: 1.3, drag: 0.63, brake: 10.6, dialMax: 8,
-    sound: { cylinders: 8, voices: [0.5, 0.62, 0.34, 0.05], rolloff: 1.45, cutoff: 190, cutoffRpm: 0.17, cutoffThrottle: 950, resonance: 4, intake: 0.28, exhaust: 0.95, lope: 0.42, sub: 1 },
+    sound: { cylinders: 8, voices: [0.5, 0.62, 0.34, 0.05], rolloff: 1.45, cutoff: 165, cutoffRpm: 0.15, cutoffThrottle: 800, resonance: 4.5, intake: 0.22, exhaust: 1.15, lope: 0.5, sub: 1.1, formant: [190, 11], scream: 0, whistle: 0.3, pops: 1 },
   },
   concept: {
-    name: "GT Concept", note: "Khronos · 11 МБ",
+    name: "GT Concept", note: "Khronos · 11 МБ", power: 480, drive: "RWD", driftScore: 8,
     mass: 1480, inertia: 2450, torque: 470, turbo: false, redline: 8000, idle: 850,
     auto: [3.15, 2.18, 1.66, 1.3, 1.05, 0.86], manual: [3.15, 2.18, 1.66, 1.3, 1.05], reverse: 3.0, final: 3.6,
     frontGrip: 0, frontDrift: 0, stiffness: 1.1, muF: 1.28, muR: 1.42, muRDrift: 1.02, driftShape: 1.42, drag: 0.42, brake: 10.5, dialMax: 9,

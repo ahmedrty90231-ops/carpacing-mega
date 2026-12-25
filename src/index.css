@@ -1,5 +1,8 @@
 @import "tailwindcss";
 
+/* landscape phones */
+@custom-variant short (@media (max-height: 520px));
+
 html,
 body,
 #root {
@@ -72,6 +75,45 @@ body,
     opacity: 0.45;
     cursor: default;
   }
+}
+
+/* thin frosted strip across the top of the menu */
+.strip {
+  background: var(--glass);
+  color: var(--ink);
+  border: 1px solid var(--line);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+}
+
+.tab {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 0.4rem;
+  height: 2rem;
+  padding: 0 0.75rem;
+  border-bottom: 2px solid transparent;
+  font-size: 0.8rem;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  cursor: pointer;
+  color: var(--muted);
+}
+.tab-on {
+  color: var(--ink);
+  border-bottom-color: var(--accent);
+}
+
+.no-bar {
+  scrollbar-width: none;
+}
+.no-bar::-webkit-scrollbar {
+  display: none;
+}
+.pan-x,
+.pan-x * {
+  touch-action: pan-x;
 }
 
 @utility btn-on {

@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Engine, type Hud as HudData, type Mode } from "./game/engine";
 import { useSettings } from "./game/settings";
-import Garage from "./ui/Garage";
 import Hud from "./ui/Hud";
 import Menu, { type Tab } from "./ui/Menu";
 
@@ -44,9 +43,21 @@ export default function App() {
   const go = useCallback(
     (m: Mode) => {
       setMode(m);
+      if (m === "menu") setTab((t) => (t === "garage" ? "play" : t));
       engine?.setPaused(false);
       engine?.setMode(m);
       (document.activeElement as HTMLElement | null)?.blur();
+    },
+    [engine],
+  );
+
+  // the "garage" tab is its own engine mode: the car brakes onto the lit pad
+  const openTab = useCallback(
+    (t: Tab) => {
+      setTab(t);
+      const m: Mode = t === "garage" ? "garage" : "menu";
+      setMode(m);
+      engine?.setMode(m);
     },
     [engine],
   );
@@ -66,10 +77,7 @@ export default function App() {
       {engine && hud && (
         <>
           {mode === "drive" && <Hud hud={hud} engine={engine} settings={settings} onMenu={() => go("menu")} />}
-          {mode === "menu" && (
-            <Menu hud={hud} engine={engine} settings={settings} tab={tab} setTab={setTab} onDrive={() => go("drive")} onGarage={() => go("garage")} invite={invite} />
-          )}
-          {mode === "garage" && <Garage settings={settings} loading={hud.loading} onBack={() => go("menu")} onDrive={() => go("drive")} />}
+          {mode !== "drive" && <Menu hud={hud} engine={engine} settings={settings} tab={tab} setTab={openTab} onDrive={() => go("drive")} invite={invite} />}
         </>
       )}
       {mode === "drive" && (

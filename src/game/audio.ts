@@ -25,6 +25,16 @@ export class CarAudio {
   private subOsc!: OscillatorNode;
   private subGain!: GainNode;
   private noise!: AudioBuffer;
+  private bus!: GainNode;
+  private formant!: BiquadFilterNode;
+  private whistle!: OscillatorNode;
+  private whistleGain!: GainNode;
+  private redline = 7000;
+  /** engine level: 1 while driving, quiet behind the menu */
+  private level = 1;
+  private lastThrottle = 0;
+  private boost = 0;
+  private popCooldown = 0;
   private profile: SoundProfile = CAR_SPECS.ferrari.sound;
   volume = 0.7;
 
@@ -33,8 +43,9 @@ export class CarAudio {
     if (this.ctx?.state === "suspended") void this.ctx.resume();
   }
 
-  setProfile(p: SoundProfile) {
+  setProfile(p: SoundProfile, redline = 7000) {
     this.profile = p;
+    this.redline = redline;
     this.applyProfile();
   }
 
@@ -50,9 +61,11 @@ export class CarAudio {
     const wave = ctx.createPeriodicWave(real, imag);
     this.oscs.forEach((o, i) => {
       o.setPeriodicWave(wave);
-      this.oscGains[i].gain.value = p.voices[i];
+      this.oscGains[i].gain.value = i < 4 ? p.voices[i as 0 | 1 | 2 | 3] : p.scream;
     });
     this.filter.Q.value = p.resonance;
+    this.formant.frequency.value = p.formant[0];
+    this.formant.gain.value = p.formant[1];
   }
 
   private init() {
@@ -90,6 +103,12 @@ export class CarAudio {
       return g;
     };
 
+    // every engine layer goes through one bus so that the menu can duck it
+    this.bus = gain(this.level);
+    this.formant = biquad("peaking", 1000, 1.4);
+    this.bus.connect(this.formant);
+    this.formant.connect(this.master);
+
     // tonal part: voices -> soft saturation -> low-pass -> volume
     this.filter = biquad("lowpass", 300, 1.5);
     this.engineGain = gain(0);
@@ -101,11 +120,11 @@ export class CarAudio {
     shaper.connect(this.filter);
     this.filter.connect(am);
     am.connect(this.engineGain);
-    this.engineGain.connect(this.master);
-    for (let i = 0; i < 4; i++) {
+    this.engineGain.connect(this.bus);
+    for (let i = 0; i < 5; i++) {
       const o = ctx.createOscillator();
       const g = gain(0);
-      o.detune.value = [0, -6, 4, 9][i];
+      o.detune.value = [0, -6, 4, 9, -11][i];
       o.connect(g);
       g.connect(shaper);
       o.start();
@@ -124,7 +143,7 @@ export class CarAudio {
     this.intakeGain = gain(0);
     noiseSource().connect(this.intakeFilter);
     this.intakeFilter.connect(this.intakeGain);
-    this.intakeGain.connect(this.master);
+    this.intakeGain.connect(this.bus);
 
     // exhaust: low noise chopped at the firing frequency
     this.exhaustFilter = biquad("lowpass", 260, 0.8);
@@ -138,7 +157,7 @@ export class CarAudio {
     noiseSource().connect(this.exhaustFilter);
     this.exhaustFilter.connect(chop);
     chop.connect(this.exhaustGain);
-    this.exhaustGain.connect(this.master);
+    this.exhaustGain.connect(this.bus);
 
     // V8 sub-bass: a sine an octave below the firing note, gently saturated so that
     // small speakers still reproduce its harmonics
@@ -152,8 +171,14 @@ export class CarAudio {
     this.subOsc.connect(subShaper);
     subShaper.connect(subLow);
     subLow.connect(this.subGain);
-    this.subGain.connect(this.master);
+    this.subGain.connect(this.bus);
     this.subOsc.start();
+
+    this.whistle = ctx.createOscillator();
+    this.whistleGain = gain(0);
+    this.whistle.connect(this.whistleGain);
+    this.whistleGain.connect(this.bus);
+    this.whistle.start();
 
     this.squealFilter = biquad("bandpass", 1100, 9);
     this.squealGain = gain(0);
@@ -185,12 +210,20 @@ export class CarAudio {
     if (this.ctx) this.master.gain.value = v;
   }
 
+  /** Engine loudness relative to driving (the menu uses about a quarter). */
+  setLevel(level: number) {
+    if (level === this.level) return;
+    const faster = level > this.level;
+    this.level = level;
+    if (this.ctx) this.bus.gain.setTargetAtTime(level, this.ctx.currentTime, faster ? 0.18 : 0.35);
+  }
+
   update(rpm: number, throttle: number, on: boolean, squeal: number, horn: boolean, remoteHorn: number) {
     if (!this.ctx) return;
     const t = this.ctx.currentTime;
     const p = this.profile;
     const f = Math.max(12, (rpm / 60) * (p.cylinders / 2)); // firing frequency
-    [0.25, 0.5, 1, 2].forEach((r, i) => this.oscs[i].frequency.setTargetAtTime(f * r, t, 0.03));
+    [0.25, 0.5, 1, 2, 4].forEach((r, i) => this.oscs[i].frequency.setTargetAtTime(f * r, t, 0.03));
     const load = Math.min(1, rpm / 7000);
     this.filter.frequency.setTargetAtTime(p.cutoff + rpm * p.cutoffRpm + throttle * p.cutoffThrottle, t, 0.06);
     this.engineGain.gain.setTargetAtTime(on ? 0.1 + throttle * 0.11 + load * 0.05 : 0, t, 0.06);
@@ -203,6 +236,17 @@ export class CarAudio {
     this.exhaustGain.gain.setTargetAtTime(on ? p.exhaust * (0.07 + throttle * 0.17 + load * 0.04) : 0, t, 0.06);
     this.subOsc.frequency.setTargetAtTime(Math.max(28, f * 0.5), t, 0.03);
     this.subGain.gain.setTargetAtTime(on ? (p.sub ?? 0) * (0.11 + throttle * 0.13 + load * 0.03) : 0, t, 0.07);
+    // turbo spools with load and dumps with a blow-off when the throttle snaps shut
+    this.boost += ((on ? throttle * load : 0) - this.boost) * 0.05;
+    this.whistle.frequency.setTargetAtTime(1500 + this.boost * 3800, t, 0.05);
+    this.whistleGain.gain.setTargetAtTime(p.whistle * this.boost * this.boost * 0.035, t, 0.08);
+    const lifted = this.lastThrottle - throttle > 0.3 || (this.lastThrottle > 0.55 && throttle < 0.15);
+    if (on && lifted && t > this.popCooldown && this.level > 0.6) {
+      this.popCooldown = t + 1.1;
+      if (p.whistle * this.boost > 0.2) this.blowOff(p.whistle * this.boost);
+      if (rpm > this.redline * 0.55 && p.pops > 0) this.pops(p.pops);
+    }
+    this.lastThrottle = throttle;
     this.squealGain.gain.setTargetAtTime(squeal * 0.32, t, 0.05);
     this.squealFilter.frequency.setTargetAtTime(850 + squeal * 450 + Math.random() * 120, t, 0.05);
     this.hornGain.gain.setTargetAtTime(horn ? 0.14 : 0, t, 0.01);
@@ -271,6 +315,41 @@ export class CarAudio {
     og.connect(this.master);
     o.start(t);
     o.stop(t + 0.14);
+  }
+
+  /** A short filtered noise burst. */
+  private burst(at: number, freq: number, q: number, peak: number, dur: number) {
+    const ctx = this.ctx!;
+    const src = ctx.createBufferSource();
+    src.buffer = this.noise;
+    const f = ctx.createBiquadFilter();
+    f.type = "bandpass";
+    f.frequency.value = freq;
+    f.Q.value = q;
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.0001, at);
+    g.gain.exponentialRampToValueAtTime(peak, at + 0.004);
+    g.gain.exponentialRampToValueAtTime(0.001, at + dur);
+    src.connect(f);
+    f.connect(g);
+    g.connect(this.bus);
+    src.start(at, Math.random());
+    src.stop(at + dur + 0.02);
+  }
+
+  /** Irregular crackle of unburnt fuel on the overrun. */
+  private pops(power: number) {
+    let at = this.ctx!.currentTime + 0.08;
+    const count = 2 + Math.floor(Math.random() * 3 + power * 4);
+    for (let i = 0; i < count; i++) {
+      const bang = i === 0 || Math.random() < 0.2;
+      this.burst(at, bang ? 180 + Math.random() * 150 : 500 + Math.random() * 1100, 1.1, power * (bang ? 1.5 : 0.55), bang ? 0.11 : 0.04);
+      at += 0.045 + Math.random() * 0.13;
+    }
+  }
+
+  private blowOff(power: number) {
+    this.burst(this.ctx!.currentTime + 0.02, 3200, 0.7, 0.16 * power, 0.32);
   }
 
   silence() {

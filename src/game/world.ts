@@ -2,10 +2,13 @@
 import * as THREE from "three";
 import { RGBELoader } from "three/examples/jsm/loaders/RGBELoader.js";
 import type { TimeOfDay } from "./settings";
-import { box, circle, type Collider } from "./collision";
+import { box, circle, ColliderGrid } from "./collision";
+import { buildCity, type CityParts } from "./citybuild";
 import { StaticBatch } from "./batch";
 import { loadTruck, proceduralCar } from "./cars";
-import { buildCity, plantTrees } from "./scenery";
+import { plantTrees, treeProtos } from "./scenery";
+import { InstanceField } from "./instancing";
+import { SPAWNS } from "./city";
 
 const HDR_BASE = "https://raw.githubusercontent.com/mrdoob/three.js/dev/examples/textures/equirectangular/";
 export const L1 = 3.2;
@@ -39,11 +42,10 @@ export function ceilingAt(x: number, z: number, y: number) {
   return Infinity;
 }
 
-export const SPAWNS = {
-  mall: { x: 0, y: 0, z: 12, h: Math.PI / 2 },
-  drift: { x: -58, y: 0, z: 2, h: Math.PI / 2 },
-  garage: { x: 35, y: 0, z: 0, h: -Math.PI / 2 },
-};
+export { SPAWNS };
+
+/** draw distances per graphics preset: [buildings, small props, fog start] */
+const RANGE = { phone: [250, 130, 60], high: [400, 230, 110], ultra: [640, 390, 170] } as const;
 
 // ------------------------------------------------------------ canvas textures
 function canvasTex(w: number, h: number, draw: (g: CanvasRenderingContext2D) => void, repeat?: [number, number]) {
@@ -144,7 +146,10 @@ const M = (x: number, y: number, z: number, ry = 0, rx = 0) =>
 
 export class World {
   group = new THREE.Group();
-  colliders: Collider[] = [];
+  colliders = new ColliderGrid();
+  private atrium = new THREE.Group();
+  private city!: CityParts;
+  private quality: keyof typeof RANGE = "high";
   sun = new THREE.DirectionalLight(0xffffff, 3);
   private hemi = new THREE.HemisphereLight(0xbfd6ff, 0x8b8880, 0.6);
   private nightLights: THREE.PointLight[] = [];
@@ -152,8 +157,7 @@ export class World {
   private skyMat: THREE.ShaderMaterial;
   private lampMat = new THREE.MeshStandardMaterial({ color: 0xf4f1e8, emissive: 0xffe6b0, emissiveIntensity: 0 });
   private windowMat: THREE.MeshPhysicalMaterial;
-  private facadeMats: THREE.MeshStandardMaterial[] = [];
-  private envCache = new Map<string, Promise<THREE.Texture>>();
+    private envCache = new Map<string, Promise<THREE.Texture>>();
   private pmrem: THREE.PMREMGenerator;
   private sunDir = new THREE.Vector3(0.4, 0.8, 0.3);
   private time: TimeOfDay = "day";
@@ -162,6 +166,7 @@ export class World {
     private scene: THREE.Scene,
     private renderer: THREE.WebGLRenderer,
   ) {
+    this.group.add(this.atrium);
     scene.add(this.group, this.hemi, this.sun, this.sun.target);
     this.pmrem = new THREE.PMREMGenerator(renderer);
     this.sun.castShadow = true;
@@ -206,6 +211,8 @@ export class World {
         }`,
     });
     this.sky = new THREE.Mesh(new THREE.SphereGeometry(400, 32, 16), this.skyMat);
+    this.sky.renderOrder = -10;
+    this.sky.frustumCulled = false;
     scene.add(this.sky);
     this.windowMat = new THREE.MeshPhysicalMaterial({ color: 0x39505f, metalness: 0.9, roughness: 0.06 });
     for (const [x, y, z] of [
@@ -244,19 +251,24 @@ export class World {
     ground.rotation.x = -Math.PI / 2;
     ground.position.set(-15, 0, -7);
     ground.receiveShadow = true;
-    this.group.add(ground);
-    const outer = new THREE.Mesh(new THREE.PlaneGeometry(900, 900), grass);
+    this.atrium.add(ground);
+    grass.polygonOffset = true;
+    grass.polygonOffsetFactor = grass.polygonOffsetUnits = 2;
+    const outer = new THREE.Mesh(new THREE.PlaneGeometry(1100, 750), grass);
     outer.rotation.x = -Math.PI / 2;
-    outer.position.y = -0.05;
+    outer.position.set(0, -0.05, -90);
+    outer.receiveShadow = true;
     this.group.add(outer);
 
     const mark = (x: number, z: number, w: number, l: number, mat: THREE.Material = white, y = 0.008, ry = 0) =>
       b.add(new THREE.PlaneGeometry(w, l), mat, M(x, y, z, ry, -Math.PI / 2));
 
-    // perimeter walls
+    // perimeter walls with a southern and an eastern gate into the city
     this.solid(b, concrete, -115, 0, -7, 0.6, 1.1, 130);
-    this.solid(b, concrete, 85, 0, -7, 0.6, 1.1, 130);
-    this.solid(b, concrete, -15, 0, 58, 200, 1.1, 0.6);
+    this.solid(b, concrete, 85, 0, -15.5, 0.6, 1.1, 113);
+    this.solid(b, concrete, 85, 0, 55, 0.6, 1.1, 6);
+    this.solid(b, concrete, -41, 0, 58, 148, 1.1, 0.6);
+    this.solid(b, concrete, 64, 0, 58, 42, 1.1, 0.6);
     this.solid(b, concrete, -15, 0, -72, 200, 1.1, 0.6);
 
     // ------------------------------------------------ mall
@@ -272,7 +284,7 @@ export class World {
     const sign = textSprite("ТЦ  «АТРИУМ»", 1024, 160, "#ffffff", "#27323f");
     sign.scale.set(20, 3.1, 1);
     sign.position.set(-2, 11.2, -57);
-    this.group.add(sign);
+    this.atrium.add(sign);
     // sidewalk with curb
     this.solid(b, concrete, -2, 0, -54, 76, 0.24, 8);
 
@@ -341,16 +353,16 @@ export class World {
     const drift = textSprite("ДРИФТ-ПЛОЩАДКА", 1024, 160);
     drift.scale.set(12, 1.9, 1);
     drift.position.set(-76, 6, -54);
-    this.group.add(drift);
+    this.atrium.add(drift);
 
     this.buildGarage(b, concrete, slab, white, yellow);
-    this.trees();
-    this.facadeMats = buildCity(b);
     // bollards near mall entrance
     for (let x = -16; x <= 12; x += 3.5) {
       b.add(new THREE.CylinderGeometry(0.12, 0.12, 0.9, 10), metal, M(x, 0.65, -50.4), true);
     }
-    b.build(this.group);
+    b.build(this.atrium);
+    this.city = buildCity(this.group, this.colliders, asphalt);
+    this.trees();
 
     loadTruck()
       .then((g) => {
@@ -365,7 +377,7 @@ export class World {
         truck.traverse((o) => {
           o.castShadow = true;
         });
-        this.group.add(truck);
+        this.atrium.add(truck);
         const c = b2.getCenter(new THREE.Vector3());
         const s = b2.getSize(new THREE.Vector3());
         this.colliders.push(box(c.x, c.z, s.x / 2, s.z / 2, 0, 0, 2.5));
@@ -466,7 +478,7 @@ export class World {
     const sign = textSprite("P  ПАРКИНГ · 3 УРОВНЯ", 1024, 160, "#ffffff", "#1e4f8f");
     sign.scale.set(10, 1.55, 1);
     sign.position.set(38.8, L1 + 1.9, 0);
-    this.group.add(sign);
+    this.atrium.add(sign);
     // a few parked cars inside
     const cars: [number, number, number, string][] = [
       [52, 0, -19.3, "#1c1f23"],
@@ -488,9 +500,19 @@ export class World {
 
   private trees() {
     const spots: [number, number][] = [];
-    for (let x = -112; x <= 84; x += 7.5) spots.push([x, 62], [x + 3, -76]);
-    for (let z = -68; z <= 56; z += 7.5) spots.push([-119, z], [89, z]);
-    plantTrees(this.group, spots);
+    for (let x = -112; x <= 84; x += 7.5) {
+      if (x < 28 || x > 48) spots.push([x, 62]);
+      spots.push([x + 3, -76]);
+    }
+    for (let z = -68; z <= 56; z += 7.5) {
+      spots.push([-119, z]);
+      if (z < 38 || z > 56) spots.push([89, z]);
+    }
+    const field = new InstanceField(300);
+    treeProtos(field);
+    plantTrees(field, spots);
+    field.build(this.atrium);
+    for (const [x, z] of spots) this.colliders.push(circle(x, z, 0.3, 0, 3));
   }
 
   private loadEnv(file: string) {
@@ -523,15 +545,14 @@ export class World {
     this.skyMat.uniforms.sunDir.value.copy(this.sunDir);
     this.skyMat.uniforms.sunColor.value.set(cfg.sun);
     this.skyMat.uniforms.clouds.value = cfg.cl;
-    this.scene.fog = new THREE.Fog(cfg.hor, 110, 390);
+    this.scene.fog = new THREE.Fog(cfg.hor, RANGE[this.quality][2], RANGE[this.quality][0]);
+    this.city.setTime(t);
     this.renderer.toneMappingExposure = cfg.exp;
     this.lampMat.emissiveIntensity = cfg.lamp;
     this.nightLights.forEach((l) => (l.intensity = t === "night" ? 70 : t === "evening" ? 14 : 0));
     this.nightLights[2].intensity = t === "day" ? 30 : 45; // the car park is always lit
     this.windowMat.emissive.set(t === "day" ? 0x000000 : 0xffd9a0);
     this.windowMat.emissiveIntensity = t === "night" ? 0.45 : 0.14;
-    // soft window light in the evening and at night
-    this.facadeMats.forEach((m) => (m.emissiveIntensity = t === "day" ? 0 : t === "evening" ? 0.55 : 0.9));
     this.scene.environmentIntensity = cfg.ei;
     this.loadEnv(cfg.env)
       .then((env) => {
@@ -540,7 +561,17 @@ export class World {
       .catch(() => console.warn("HDR environment unavailable"));
   }
 
-  setShadows(size: number) {
+  setQuality(q: keyof typeof RANGE) {
+    this.quality = q;
+    this.setShadows(q === "phone" ? 1024 : q === "high" ? 2048 : 4096);
+    const fog = this.scene.fog as THREE.Fog | null;
+    if (fog) {
+      fog.near = RANGE[q][2];
+      fog.far = RANGE[q][0];
+    }
+  }
+
+  private setShadows(size: number) {
     this.sun.castShadow = size > 0;
     if (size > 0 && this.sun.shadow.mapSize.x !== size) {
       this.sun.shadow.mapSize.set(size, size);
@@ -549,9 +580,13 @@ export class World {
     }
   }
 
-  update(focus: THREE.Vector3, camPos: THREE.Vector3) {
+  update(focus: THREE.Vector3, camPos: THREE.Vector3, time: number) {
     this.sun.target.position.copy(focus);
     this.sun.position.copy(focus).addScaledVector(this.sunDir, 70);
     this.sky.position.copy(camPos);
+    const [far, detail] = RANGE[this.quality];
+    this.city.field.cull(camPos.x, camPos.z, far, detail);
+    this.city.update(time);
+    this.atrium.visible = Math.hypot(camPos.x + 15, camPos.z + 7) < far + 110;
   }
 }

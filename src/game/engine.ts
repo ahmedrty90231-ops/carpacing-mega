@@ -1,8 +1,11 @@
 /** Main game orchestrator: rendering, input, simulation, cameras, missions and networking. */
 import * as THREE from "three";
 import { CarAudio } from "./audio";
-import { createCar, lookOf, proceduralCar, type CarVisual, type LampState } from "./cars";
+import { createCar, getTemplate, lookOf, proceduralCar, type CarVisual, type LampState } from "./cars";
 import { CAR_SPECS } from "./carSpecs";
+import { ROUNDABOUT, SPEED_BUMPS } from "./city";
+import { Autopilot, blendShots, Pad, shot, SHOT_COUNT } from "./showcase";
+import { Traffic, type Obstacle } from "./traffic";
 import { hudLayout } from "./hudLayout";
 import { box, circle, carParts, hitTest, rayCast, type Box, type Collider } from "./collision";
 import { Skids, Smoke } from "./effects";
@@ -10,10 +13,12 @@ import { keys, resetInput, touchInput } from "./input";
 import { MISSIONS, type Mission } from "./missions";
 import { FLAG, Net, type PlayerInfo, type Snapshot } from "./net";
 import { AXLE_F, AXLE_R, Vehicle, WHEELBASE, type Selector } from "./physics";
-import { getSettings, isCarId, setSettings, subscribeSettings, type MapId, type Settings } from "./settings";
+import { getSettings, isCarId, setSettings, subscribeSettings, CAR_IDS, type MapId, type Settings } from "./settings";
 import { ceilingAt, heightAt, SPAWNS, textSprite, World } from "./world";
 
 export type Mode = "menu" | "drive" | "garage";
+export type GarageFocus = "body" | "wheels" | "lights" | "interior";
+type Pose3 = { x: number; y: number; z: number; h: number };
 export const CAMERAS = ["Орбита", "Салон", "Капот", "Задний ход"] as const;
 
 export interface MissionState {
@@ -55,6 +60,13 @@ export interface Hud {
   room: { role: "host" | "client" | null; code: string; players: PlayerInfo[]; status: "online" | "reconnecting"; transport: "" | "p2p" | "relay" };
   chat: { id: number; name: string; text: string }[];
   fps: number;
+  /** the menu autopilot is driving */
+  demo: boolean;
+  /** location explicitly chosen for the next start */
+  pending: MapId | null;
+  pos: { x: number; z: number; h: number };
+  friends: { x: number; z: number; name: string }[];
+  traffic: Obstacle[];
 }
 
 interface Remote {
@@ -80,13 +92,13 @@ const DRIFT_POLES = [
 export class Engine {
   private renderer: THREE.WebGLRenderer;
   private scene = new THREE.Scene();
-  private camera = new THREE.PerspectiveCamera(58, 1, 0.1, 900);
+  private camera = new THREE.PerspectiveCamera(58, 1, 0.1, 1200);
   private world: World;
   private car: CarVisual | null = null;
   private carToken = 0;
   readonly v = new Vehicle();
   private audio = new CarAudio();
-  private smoke = new Smoke(1100);
+  private smoke = new Smoke(1600);
   private skids = new Skids();
   private net: Net;
   private remotes = new Map<string, Remote>();
@@ -145,6 +157,29 @@ export class Engine {
   private listeners = new Set<(h: Hud) => void>();
   private fps = 60;
   private frame = 0;
+  private frameDt = 1 / 60;
+  /** soft fill inside the cabin so that the dashboard stays readable after dark */
+  private cabin = new THREE.PointLight(0xffe2c0, 0, 1.8, 1.6);
+
+  // menu attract mode
+  private demo = true;
+  private hasDriven = false;
+  private pilot = new Autopilot();
+  private pad = new Pad();
+  private traffic = new Traffic();
+  private pendingPlace: Pose3 | null = null;
+  private pendingMap: MapId | null = null;
+  private shotIndex = 0;
+  private shotTime = 0;
+  private shotLength = 8;
+  private shotHeading = 0;
+  private shotInterior = false;
+  private garageFocus: GarageFocus = "body";
+  /** short camera move from a remembered pose (car space) to the live camera */
+  private camBlend: { t: number; dur: number; pos: THREE.Vector3; quat: THREE.Quaternion; fov: number } | null = null;
+  private fadeEl = document.createElement("div");
+  private fade = 1;
+  private onBump = new Set<number>();
 
   // overlay (mirrors + reversing camera screen)
   private overlayScene = new THREE.Scene();
@@ -165,9 +200,11 @@ export class Engine {
     canvas.style.display = "block";
     canvas.style.touchAction = "none";
     container.appendChild(canvas);
+    this.fadeEl.style.cssText = "position:absolute;inset:0;background:#07090c;pointer-events:none;opacity:1";
+    container.appendChild(this.fadeEl);
 
     this.world = new World(this.scene, this.renderer);
-    this.scene.add(this.smoke.points, this.skids.mesh, this.missionGroup);
+    this.scene.add(this.cabin, this.smoke.points, this.skids.mesh, this.missionGroup, this.traffic.group, this.pad.group);
 
     // mirrors: rear-view, left, right, reversing screen
     const specs: [number, number, number][] = [
@@ -177,7 +214,7 @@ export class Engine {
       [80, 400, 240],
     ];
     for (const [fov, w, h] of specs) {
-      const cam = new THREE.PerspectiveCamera(fov, w / h, 0.15, 250);
+      const cam = new THREE.PerspectiveCamera(fov, w / h, 0.15, 520);
       const rt = new THREE.WebGLRenderTarget(w, h, { type: THREE.HalfFloatType, samples: 2 });
       const geo = new THREE.PlaneGeometry(1, 1);
       const uv = geo.attributes.uv as THREE.BufferAttribute;
@@ -236,7 +273,10 @@ export class Engine {
         this.notify(reason);
       },
       onStatus: (text) => this.notify(text),
-      hostPose: () => [this.v.x, this.v.y, this.v.z, this.v.h],
+      hostPose: () => {
+        const p = this.demo ? (this.pendingPlace ?? this.spawnPose(this.settings.map)) : this.v;
+        return [p.x, p.y, p.z, p.h];
+      },
       room: () => ({ time: this.settings.time, map: this.settings.map }),
     });
 
@@ -248,9 +288,15 @@ export class Engine {
     this.applySpec();
     const sp = SPAWNS[this.settings.map];
     this.v.place(sp.x, sp.y, sp.z, sp.h);
+    this.pilot.update(0.001, 0, this.v, [], this.settings.maxSteer, false);
+    this.shotHeading = this.v.h;
+    this.traffic.clearAround(this.v.x, this.v.z);
     this.recenterCamera();
-    void this.loadCar();
+    this.applyViewOffset();
+    this.audio.setLevel(0.22);
+    void this.loadCar().then(() => this.preload());
     this.raf = requestAnimationFrame(this.loop);
+    if (location.search.includes("debug")) (window as unknown as { __engine: Engine }).__engine = this;
   }
 
   // ------------------------------------------------------------- public API
@@ -262,24 +308,133 @@ export class Engine {
   }
 
   setMode(m: Mode) {
-    this.mode = m;
+    const prev = this.mode;
+    if (prev === m) return;
     resetInput();
     this.audio.resume();
     if (m === "drive") {
+      this.mode = m;
       this.camDist = 7.2;
-      this.recenterCamera();
+      if (this.demo) this.leaveDemo();
+      else {
+        this.recenterCamera();
+        if (this.pendingPlace) this.placeAt(this.pendingPlace);
+      }
+      this.pendingPlace = this.pendingMap = null;
+      this.hasDriven = true;
     } else {
-      this.userYaw = 2.45;
-      this.userPitch = 0.2;
-      this.camDist = m === "garage" ? 6.2 : 7.5;
-      this.camYaw = this.v.h;
-      this.v.vx = this.v.vz = this.v.r = 0;
+      this.blendCamera(m === "garage" ? 1.1 : 0.8);
+      this.mode = m;
+      // a running mission or a session in a network room keeps the real car where it is
+      const keep = this.mission?.status === "run" || (!!this.net.role && this.hasDriven);
+      if (!this.demo && !keep) this.enterDemo();
+      if (m === "garage") {
+        this.garageFocus = "body";
+        this.userYaw = 2.45;
+        this.userPitch = 0.2;
+        this.camDist = 6.2;
+        this.camYaw = this.v.h;
+      } else {
+        this.userYaw = 2.45;
+        this.userPitch = 0.2;
+        this.camDist = 7.5;
+        this.camYaw = this.v.h;
+        this.shotTime = 0;
+        this.shotIndex = 0;
+        this.shotHeading = this.v.h;
+      }
+      if (!this.demo) this.v.vx = this.v.vz = this.v.r = 0;
     }
+    this.audio.setLevel(m === "drive" ? 1 : 0.22);
     this.applyViewOffset();
+  }
+
+  /** Pick where the next "drive" starts; null = take over the car on the move. */
+  chooseLocation(map: MapId | null) {
+    this.pendingMap = map;
+    this.pendingPlace = map ? this.spawnPose(map) : null;
+    if (map) setSettings({ map });
+  }
+
+  focusGarage(part: GarageFocus) {
+    this.blendCamera(0.9);
+    if (part === "interior" || this.garageFocus === "interior") this.fade = 0.9;
+    this.garageFocus = part;
+    const preset = { body: [2.45, 0.2, 6.2], wheels: [-Math.PI / 2 + 0.25, 0.08, 2.7], lights: [Math.PI - 0.55, 0.1, 3.4], interior: [0, 0.26, 6] }[part];
+    [this.userYaw, this.userPitch, this.camDist] = preset;
+    this.camYaw = this.v.h;
+    this.lastDrag = this.time;
+  }
+
+  private enterDemo() {
+    const { x, z, speed } = this.v;
+    this.exitMission();
+    this.demo = true;
+    this.pilot.snapTo(x, z);
+    this.pilot.speed = clamp(speed, 9, 17);
+    this.pilot.update(0.001, this.time, this.v, [], this.settings.maxSteer, false);
+    this.left = this.right = this.hazard = false;
+    this.skids.clear();
+    this.sensors.fill(999);
+    this.drift.combo = 0;
+    // the car had to jump to the route: cover the cut
+    if (Math.hypot(this.v.x - x, this.v.z - z) > 4) {
+      this.fade = 1;
+      this.camBlend = null;
+    }
+  }
+
+  private leaveDemo() {
+    const v = this.v;
+    this.demo = false;
+    if (this.pendingPlace) {
+      this.fade = 1;
+      return this.placeAt(this.pendingPlace);
+    }
+    // hand over on the move: same place, same speed, a matching gear
+    const speed = this.pilot.speed;
+    const moving = speed > 1;
+    v.selector = moving ? "D" : "P";
+    v.autoGear = speed > 14 ? 3 : speed > 7 ? 2 : 1;
+    v.gear = this.settings.transmission === "manual" ? (speed > 14 ? 3 : speed > 6 ? 2 : moving ? 1 : 0) : 0;
+    v.engineOn = true;
+    v.engineW = (v.rpm * Math.PI) / 30;
+    this.blendCamera(0.6);
+    const blend = this.camBlend;
+    this.recenterCamera();
+    this.camBlend = blend;
+    this.lights = this.settings.time !== "day";
+  }
+
+  private blendCamera(dur: number) {
+    const inv = new THREE.Matrix4().compose(
+      new THREE.Vector3(this.v.x, this.v.y, this.v.z),
+      new THREE.Quaternion().setFromEuler(new THREE.Euler(this.v.slopePitch, this.v.h, 0, "YXZ")),
+      new THREE.Vector3(1, 1, 1),
+    ).invert();
+    this.camBlend = { t: 0, dur, pos: this.camera.position.clone().applyMatrix4(inv), quat: this.camera.quaternion.clone(), fov: this.camera.fov };
+  }
+
+  private placeAt(p: Pose3) {
+    this.v.place(p.x, p.y, p.z, p.h);
+    this.traffic.clearAround(p.x, p.z);
+    this.recenterCamera();
+    this.skids.clear();
+  }
+
+  /** Warm the model cache so that swapping cars in the carousel is instant. */
+  private async preload() {
+    for (const id of CAR_IDS) {
+      if (this.disposed) return;
+      // the 11 MB concept is only fetched on demand on the phone preset
+      if (id === "concept" && this.settings.quality === "phone") continue;
+      await getTemplate(id).catch(() => {});
+    }
   }
 
   /** Put the chase camera straight behind the boot. */
   private recenterCamera() {
+    this.camBlend = null;
     this.camYaw = this.v.h;
     this.userYaw = 0;
     this.userPitch = 0.26;
@@ -362,7 +517,19 @@ export class Engine {
     this.teleport(this.settings.map);
   }
 
+  /** Jump to a location (in the menu it becomes the starting point). */
   teleport(map: MapId) {
+    if (this.demo) {
+      this.pendingPlace = this.spawnPose(map);
+      this.pendingMap = map;
+    } else {
+      if (this.mission) this.exitMission();
+      this.placeAt(this.spawnPose(map));
+      this.fade = 0.8;
+    }
+  }
+
+  private spawnPose(map: MapId): Pose3 {
     const s = SPAWNS[map];
     let x: number = s.x;
     let z: number = s.z;
@@ -370,12 +537,12 @@ export class Engine {
     for (let i = 0; i < 8; i++) {
       const busy = [...this.remotes.values()].some((r) => r.cur && Math.hypot(r.cur[0] - x, r.cur[2] - z) < 3);
       if (!busy) break;
-      if (map === "garage") x -= 5.5;
-      else z += 3.2;
+      // step sideways or backwards, whichever keeps us on the same lane
+      const along = map === "garage" ? [-5.5, 0] : [Math.sin(s.h) * 6, Math.cos(s.h) * 6];
+      x += along[0];
+      z += along[1];
     }
-    this.v.place(x, s.y, z, s.h);
-    this.recenterCamera();
-    this.skids.clear();
+    return { x, y: s.y, z, h: s.h };
   }
 
   private spawnNear(host: [number, number, number, number], slot: number) {
@@ -392,10 +559,11 @@ export class Engine {
       const z = hz + fz * f + rz * s;
       if (Math.abs(heightAt(x, z, hy) - hy) > 0.3) continue;
       const parts = carParts(x, z, hh, hy);
-      if (this.world.colliders.some((c) => parts.some((p) => hitTest(p, c)))) continue;
+      if (this.world.colliders.near(x, z, 6).some((c) => parts.some((p) => hitTest(p, c)))) continue;
       if (++free < slot) continue;
-      this.v.place(x, hy, z, hh);
-      this.recenterCamera();
+      const pose = { x, y: hy, z, h: hh };
+      if (this.demo) this.pendingPlace = pose;
+      else this.placeAt(pose);
       return;
     }
     this.teleport(this.settings.map);
@@ -410,6 +578,7 @@ export class Engine {
   async hostRoom() {
     this.exitMission();
     this.leaveRoom();
+    this.hasDriven = !this.demo;
     const code = await this.net.host(this.me());
     this.teleport(this.settings.map);
     return code;
@@ -418,6 +587,7 @@ export class Engine {
   async joinRoom(code: string) {
     this.exitMission();
     this.leaveRoom();
+    this.hasDriven = !this.demo;
     await this.net.join(code, this.me());
   }
 
@@ -525,9 +695,8 @@ export class Engine {
     tg.add(tri);
     g.add(tg);
     const sp = def.spawn;
-    this.v.place(sp.x, sp.y, sp.z, sp.h);
-    this.recenterCamera();
-    this.skids.clear();
+    this.demo = false;
+    this.placeAt(sp);
   }
 
   exitMission() {
@@ -677,7 +846,7 @@ export class Engine {
         const other = [...this.pointers.entries()].find(([id]) => id !== e.pointerId)![1];
         const before = Math.hypot(p.x - other.x, p.y - other.y);
         const after = Math.hypot(e.clientX - other.x, e.clientY - other.y);
-        this.camDist = clamp(this.camDist * (before / Math.max(1, after)), 4, 16);
+        this.camDist = clamp(this.camDist * (before / Math.max(1, after)), this.mode === "garage" ? 2.4 : 4, 16);
       }
       p.x = e.clientX;
       p.y = e.clientY;
@@ -692,7 +861,7 @@ export class Engine {
       "wheel",
       (e) => {
         e.preventDefault();
-        this.camDist = clamp(this.camDist + e.deltaY * 0.006, 4, 16);
+        this.camDist = clamp(this.camDist + e.deltaY * 0.006, this.mode === "garage" ? 2.4 : 4, 16);
       },
       { passive: false },
     );
@@ -711,7 +880,7 @@ export class Engine {
     const looks = s.paint !== prev.paint || s.rim !== prev.rim || s.tint !== prev.tint || s.roof !== prev.roof || s.antichrome !== prev.antichrome;
     if (s.car !== prev.car) {
       this.applySpec();
-      this.recenterCamera();
+      if (this.mode === "drive") this.recenterCamera();
       void this.loadCar();
     } else if (looks) this.car?.setLook(lookOf(s));
     if (s.car !== prev.car || looks || s.nickname !== prev.nickname) {
@@ -728,7 +897,7 @@ export class Engine {
         v.autoGear = Math.max(1, v.gear);
       }
       if (!v.engineOn) v.startEngine();
-      this.notify(s.transmission === "manual" ? "МКПП: сцепление — Shift / левая педаль" : "АКПП включена");
+      if (!this.demo) this.notify(s.transmission === "manual" ? "МКПП: сцепление — Shift / левая педаль" : "АКПП включена");
     }
     if (s.drift !== prev.drift) this.notify(s.drift ? "Drift Mode: стабилизация отключена" : "Grip Mode: максимальное сцепление");
   }
@@ -736,7 +905,7 @@ export class Engine {
   private applySpec() {
     const spec = CAR_SPECS[this.settings.car];
     this.v.setSpec(spec);
-    this.audio.setProfile(spec.sound);
+    this.audio.setProfile(spec.sound, spec.redline);
   }
 
   private async loadCar() {
@@ -759,7 +928,7 @@ export class Engine {
     const q = this.settings.quality;
     const dpr = window.devicePixelRatio || 1;
     this.renderer.setPixelRatio(q === "phone" ? Math.min(dpr, 1.25) : q === "high" ? Math.min(dpr, 1.5) : Math.min(Math.max(dpr, 1.5), 2));
-    this.world.setShadows(q === "phone" ? 1024 : q === "high" ? 2048 : 4096);
+    this.world.setQuality(q);
     this.resize();
   }
 
@@ -777,7 +946,11 @@ export class Engine {
   }
 
   private applyViewOffset() {
-    if (this.mode === "garage" && this.width > 640) this.camera.setViewOffset(this.width, this.height, this.width * 0.18, 0, this.width, this.height);
+    const w = this.width;
+    const h = this.height;
+    // keep the car clear of the menu: above the carousel, left of the garage panel
+    if (this.mode === "garage" && w > 640) this.camera.setViewOffset(w, h, w * 0.14, h * 0.08, w, h);
+    else if (this.mode === "menu") this.camera.setViewOffset(w, h, 0, h * 0.09, w, h);
     else this.camera.clearViewOffset();
     this.camera.updateProjectionMatrix();
   }
@@ -793,20 +966,33 @@ export class Engine {
     const dt = Math.min(raw, 1 / 20);
     this.fps += (1 / Math.max(raw, 0.001) - this.fps) * 0.05;
     this.time += dt;
+    this.frameDt = dt;
     this.frame++;
 
     const driving = this.mode === "drive";
+    this.traffic.enabled = !this.net.role;
+    const friends: Obstacle[] = [];
+    this.remotes.forEach((r) => r.cur && friends.push({ x: r.cur[0], z: r.cur[2] }));
+    this.traffic.update(dt, this.time, [this.v, ...friends], this.settings.time !== "day");
+    if (this.demo) this.autopilot(dt, friends, this.mode === "garage");
+    // for the first moments after "drive" the autopilot holds the line unless the player reacts
+    else if (driving && this.camBlend && !this.hasInput()) this.autopilot(dt, friends, false);
     // in a network room the world keeps running while a menu is open
-    if (driving && (!this.paused || this.net.role)) this.simulate(dt);
+    else if (driving && (!this.paused || this.net.role)) this.simulate(dt);
+    this.pad.update(dt, this.v, this.demo && this.mode === "garage" && this.pilot.speed < 1.5);
     this.updateCarVisual();
     this.updateRemotes();
     this.updateEffects(dt);
     this.updateCamera(dt);
+    const inCabin = (this.mode === "drive" && this.camMode === 1) || this.shotInterior;
+    this.cabin.intensity = !inCabin ? 0 : this.settings.time === "night" ? 0.5 : this.settings.time === "evening" ? 0.35 : 0;
+    if (inCabin && this.car) this.cabin.position.copy(this.local(this.car.eye.x + 0.35, this.car.eye.y + 0.02, this.car.eye.z - 0.1));
+    this.updateFade(dt);
     this.updateAudio();
     this.render();
 
     this.netTimer += dt;
-    if (this.net.role && this.netTimer >= 0.05) {
+    if (this.net.role && !this.demo && this.netTimer >= 0.05) {
       this.netTimer = 0;
       this.net.sendState(this.snapshot());
     }
@@ -816,6 +1002,23 @@ export class Engine {
       this.emit();
     }
   };
+
+  private autopilot(dt: number, friends: Obstacle[], park: boolean) {
+    // on hand-over the pilot continues with the speed it already has
+    this.pilot.update(dt, this.time, this.v, [...this.traffic.positions(), ...friends], this.settings.maxSteer, park);
+    this.throttle = this.pilot.speed > 0.5 ? 0.22 : 0;
+    this.brake = 0;
+  }
+
+  private hasInput() {
+    const t = touchInput;
+    return keys.size > 0 || t.throttle > 0 || t.brake > 0 || t.steering || t.arrowLeft || t.arrowRight || t.handbrake;
+  }
+
+  private updateFade(dt: number) {
+    this.fade = Math.max(0, this.fade - dt * (this.loading < 1 && this.demo && !this.car ? 0 : 2.6));
+    this.fadeEl.style.opacity = String(Math.min(1, this.fade));
+  }
 
   private readControls(dt: number) {
     const k = (a: string, b?: string) => keys.has(a) || (!!b && keys.has(b));
@@ -867,7 +1070,7 @@ export class Engine {
       const r = c.type === "circle" ? c.r : c.hw + c.hl;
       return Math.abs(c.x - v.x) < r + 7 && Math.abs(c.z - v.z) < r + 7;
     };
-    return [...this.world.colliders, ...this.missionColliders].filter(near);
+    return [...this.world.colliders.near(v.x, v.z, 9), ...this.missionColliders].filter(near);
   }
 
   private remoteBoxes() {
@@ -903,7 +1106,7 @@ export class Engine {
 
     // collisions
     const list = this.colliders();
-    const others = this.remoteBoxes();
+    const others = [...this.remoteBoxes(), ...this.traffic.boxes(v.x, v.z)];
     let touched = false;
     let impact = 0;
     const resolve = (part: Box, c2: Collider, ovx: number, ovz: number, share: number) => {
@@ -942,8 +1145,23 @@ export class Engine {
       this.mission.message = "Касание препятствия! Проверяйте зеркала и парктроник.";
       this.audio.beep(180, 0.5, 0.2);
     }
+    // speed bumps kick each axle as it rolls over them
+    SPEED_BUMPS.forEach((b, i) => {
+      [AXLE_F, -AXLE_R].forEach((axle, k) => {
+        const px = v.x + fx * axle;
+        const pz = v.z + fz * axle;
+        const on = Math.abs(b.axis === "x" ? px - b.x : pz - b.z) < 0.4 && Math.abs(b.axis === "x" ? pz - b.z : px - b.x) < b.width / 2;
+        const key = i * 2 + k;
+        if (on && !this.onBump.has(key) && v.speed > 1) {
+          this.onBump.add(key);
+          v.bump(Math.min(0.35, 0.05 + v.speed * 0.018));
+          this.audio.thud(Math.min(1.6, v.speed * 0.12));
+        } else if (!on) this.onBump.delete(key);
+      });
+    });
+
     // safety net
-    if (v.x < -114 || v.x > 84 || v.z < -71 || v.z > 57 || !Number.isFinite(v.x)) this.resetCar();
+    if (Math.abs(v.x) > 455 || v.z < -455 || v.z > 290 || !Number.isFinite(v.x)) this.resetCar();
 
     // self-cancelling indicators
     if ((this.left && v.steer < -0.25) || (this.right && v.steer > 0.25)) this.signalArmed = true;
@@ -1010,7 +1228,10 @@ export class Engine {
       d.time += dt;
       let mult = 1 + Math.min(3, Math.floor(d.time / 2.5));
       d.label = "Дрифт";
-      if (DRIFT_POLES.some(([x, z]) => Math.hypot(v.x - x, v.z - z) < 9.5)) {
+      if (Math.hypot(v.x - ROUNDABOUT.x, v.z - ROUNDABOUT.z) < ROUNDABOUT.outer) {
+        mult += 1;
+        d.label = "Дрифт по кольцу";
+      } else if (DRIFT_POLES.some(([x, z]) => Math.hypot(v.x - x, v.z - z) < 9.5)) {
         mult += 1;
         d.label = "Вокруг столба";
       }
@@ -1040,8 +1261,8 @@ export class Engine {
     const blink = this.time % 0.76 < 0.38;
     const reverse = this.settings.transmission === "auto" ? this.v.selector === "R" : this.v.gear === -1;
     return {
-      head: this.lights,
-      brake: this.mode === "drive" && this.v.braking,
+      head: this.demo ? this.settings.time !== "day" : this.lights,
+      brake: (this.mode === "drive" || this.demo) && this.v.braking,
       reverse: this.mode === "drive" && reverse,
       left: blink && (this.left || this.hazard),
       right: blink && (this.right || this.hazard),
@@ -1051,7 +1272,7 @@ export class Engine {
   private updateCarVisual() {
     const car = this.car;
     const v = this.v;
-    this.world.update(new THREE.Vector3(v.x, v.y, v.z), this.camera.position);
+    this.world.update(new THREE.Vector3(v.x, v.y, v.z), this.camera.position, this.time);
     if (!car) return;
     car.root.position.set(v.x, v.y, v.z);
     car.root.rotation.set(v.slopePitch, v.h, 0);
@@ -1065,9 +1286,10 @@ export class Engine {
       heave: v.heave,
       rideHeight: this.settings.rideHeight,
       camber: this.settings.camber,
+      dt: this.frameDt,
     });
     car.setLamps(this.lampState(), this.settings.time !== "day");
-    car.setCockpit(this.mode === "drive" && this.camMode === 1);
+    car.setCockpit((this.mode === "drive" && this.camMode === 1) || (this.mode !== "drive" && this.shotInterior));
   }
 
   private snapshot(): Snapshot {
@@ -1108,7 +1330,7 @@ export class Engine {
       car.root.visible = true;
       car.root.position.set(s[0], s[1], s[2]);
       car.root.rotation.set(s[15] || 0, s[3], 0);
-      car.setPose({ steer: s[4], delta: s[5], spinF: s[6], spinR: s[7], pitch: s[10], roll: s[11], heave: 0, rideHeight: s[13], camber: s[14] });
+      car.setPose({ steer: s[4], delta: s[5], spinF: s[6], spinR: s[7], pitch: s[10], roll: s[11], heave: 0, rideHeight: s[13], camber: s[14], dt: this.frameDt });
       const f = s[12];
       const blink = this.time % 0.76 < 0.38;
       car.setLamps(
@@ -1124,7 +1346,7 @@ export class Engine {
     });
   }
 
-  private tyreFx(key: string, x: number, y: number, z: number, h: number, slip: number, vx: number, vz: number, drift: boolean, track = 0.8) {
+  private tyreFx(key: string, x: number, y: number, z: number, h: number, slip: number, vx: number, vz: number, drift: boolean, track = 0.8, sx = 0, sz = 0) {
     const fx = -Math.sin(h);
     const fz = -Math.cos(h);
     const rx = Math.cos(h);
@@ -1135,14 +1357,19 @@ export class Engine {
       const wz = z - fz * AXLE_R + rz * side * track;
       this.skids.track(key + side, wx, y, wz, slip > 0.25);
       if (slip > 0.3 && Math.random() < (drift ? 0.95 : 0.3)) {
-        this.smoke.emit(wx - fx * 0.1, y, wz - fz * 0.1, vx, vz, slip * (drift ? 0.9 : 0.35));
+        // the cloud is flung out of the arch and dragged along the direction of the slide
+        this.smoke.emit(wx - fx * 0.1, y, wz - fz * 0.1, vx, vz, slip * (drift ? 0.9 : 0.35), sx + rx * side * 0.7, sz + rz * side * 0.7);
+        if (drift && slip > 0.55) this.smoke.emit(wx + fx * 0.25, y, wz + fz * 0.25, vx * 0.5, vz * 0.5, slip * 0.5, sx + rx * side, sz + rz * side);
       }
     }
   }
 
   private updateEffects(dt: number) {
     const v = this.v;
-    if (this.mode === "drive") this.tyreFx("me", v.x, v.y, v.z, v.h, v.rearSlip, v.vx, v.vz, this.settings.drift, this.car?.rearTrack);
+    if (this.mode === "drive" && !this.demo) {
+      const forward = v.forwardSpeed;
+      this.tyreFx("me", v.x, v.y, v.z, v.h, v.rearSlip, v.vx, v.vz, this.settings.drift, this.car?.rearTrack, (v.vx - v.fwdX * forward) * 0.6, (v.vz - v.fwdZ * forward) * 0.6);
+    }
     this.remotes.forEach((r) => {
       const s = r.cur;
       if (s) this.tyreFx(r.info.id, s[0], s[1], s[2], s[3], s[9], -Math.sin(s[3]) * s[8], -Math.cos(s[3]) * s[8], s[9] > 0.3, r.visual?.rearTrack);
@@ -1163,7 +1390,7 @@ export class Engine {
     });
     const drive = this.mode === "drive" && (!this.paused || !!this.net.role);
     const squeal = drive ? Math.max(v.rearSlip, v.frontSlip * 0.6) : 0;
-    this.audio.update(v.rpm, this.throttle, v.engineOn && drive, squeal, this.hornOn(), remote);
+    this.audio.update(v.rpm, this.throttle, v.engineOn && (drive || this.demo), squeal, this.hornOn(), remote);
     const gear = this.settings.transmission === "manual" ? v.gear : v.selector === "D" ? v.autoGear : 0;
     if (gear !== 0) {
       if (this.lastGear !== 0 && gear !== this.lastGear && drive && v.engineOn) this.audio.shiftPop(0.55 + this.throttle * 0.45);
@@ -1182,12 +1409,24 @@ export class Engine {
   private updateCamera(dt: number) {
     const v = this.v;
     const cam = this.camera;
+    const interiorFocus = this.mode === "garage" && this.garageFocus === "interior";
     const mode = this.mode === "drive" ? this.camMode : 0;
     let fov = 58;
+    this.shotInterior = false;
     cam.layers.disable(1);
     this.renderer.domElement.style.transform = mode === 3 ? "scaleX(-1)" : "";
 
-    if (mode === 0) {
+    if (this.mode === "menu" && this.demo) {
+      this.cinematicCamera(dt);
+      fov = cam.userData.shotFov as number;
+    } else if (interiorFocus) {
+      const e = this.car?.eye ?? new THREE.Vector3(-0.35, 1.13, 0.22);
+      cam.position.copy(this.local(e.x + 0.34, e.y + this.settings.rideHeight + v.heave + 0.06, e.z + 0.2));
+      cam.rotation.set(v.slopePitch - 0.3 - (this.userPitch - 0.26) * 0.7, v.h + 0.22 + this.userYaw, 0, "YXZ");
+      cam.near = 0.05;
+      fov = 72;
+      this.shotInterior = true;
+    } else if (mode === 0) {
       let heading = v.h;
       if (this.mode === "drive") {
         if (this.settings.drift && v.speed > 6 && v.forwardSpeed > 0) heading = lerpAngle(v.h, Math.atan2(-v.vx, -v.vz), 0.6);
@@ -1199,7 +1438,10 @@ export class Engine {
           this.userPitch += (0.26 - this.userPitch) * Math.min(1, dt * 4);
         }
         this.camYaw = lerpAngle(this.camYaw, heading, Math.min(1, dt * (this.settings.drift ? 3 : 4.5)));
-      } else if (this.time - this.lastDrag > 3) this.userYaw += dt * 0.12;
+      } else {
+        this.camYaw = v.h;
+        if (this.time - this.lastDrag > 4 && this.garageFocus === "body") this.userYaw += dt * 0.12;
+      }
 
       const wanted = this.camYaw + this.userYaw;
       const ceil = ceilingAt(v.x, v.z, v.y);
@@ -1207,19 +1449,24 @@ export class Engine {
       let dist = this.camDist * narrow;
       if (ceil !== Infinity) dist = Math.min(dist, 6.5);
       const target = new THREE.Vector3(v.x, v.y + 0.95, v.z);
+      if (this.mode === "garage") {
+        if (this.garageFocus === "wheels") target.copy(this.local(-0.8, 0.42, -1.15));
+        else if (this.garageFocus === "lights") target.copy(this.local(-0.45, 0.65, -1.9));
+      }
+      const nearby = this.world.colliders.near(v.x, v.z, Math.min(20, dist + 4));
       let horiz = Math.cos(this.userPitch) * dist;
       let cy = target.y + Math.sin(this.userPitch) * dist + 0.25;
       if (ceil !== Infinity) cy = Math.min(cy, ceil - 0.2);
 
       // Never closer than MIN_CAM to the car: swing aside or climb over obstacles instead
       // of being pushed into the boot.
-      const MIN_CAM = 4.4;
+      const MIN_CAM = this.mode === "garage" ? Math.min(4.4, this.camDist * 0.9) : 4.4;
       const GAP = 0.35;
       const clear = (yaw: number) => {
         let free = Infinity;
         const dx = Math.sin(yaw);
         const dz = Math.cos(yaw);
-        for (const c of this.world.colliders) {
+        for (const c of nearby) {
           if (c.type !== "box" || c.y1 - c.y0 < 0.9 || cy > c.y1 + 0.35 || c.y1 < v.y + 0.5 || c.y0 > cy) continue;
           free = Math.min(free, rayCast(v.x, v.z, dx, dz, clamp(cy, c.y0, c.y1), c) - GAP);
         }
@@ -1249,7 +1496,7 @@ export class Engine {
           horiz = Math.max(horiz, Math.sqrt(Math.max(0, MIN_CAM * MIN_CAM - (cy - target.y) ** 2)));
         }
       }
-      cam.position.set(v.x + Math.sin(yaw) * horiz, Math.max(cy, v.y + 0.9), v.z + Math.cos(yaw) * horiz);
+      cam.position.set(target.x + Math.sin(yaw) * horiz, Math.max(cy, v.y + (this.mode === "garage" ? 0.45 : 0.9)), target.z + Math.cos(yaw) * horiz);
       cam.lookAt(target);
       cam.near = 0.2;
     } else if (mode === 1) {
@@ -1275,11 +1522,59 @@ export class Engine {
       cam.layers.enable(1);
       fov = 80;
     }
+    const blend = this.camBlend;
+    if (blend) {
+      blend.t += dt / blend.dur;
+      if (blend.t >= 1) this.camBlend = null;
+      else {
+        const e = blend.t * blend.t * (3 - 2 * blend.t);
+        const from = this.local(blend.pos.x, blend.pos.y, blend.pos.z);
+        cam.position.lerpVectors(from, cam.position.clone(), e);
+        cam.quaternion.slerpQuaternions(blend.quat, cam.quaternion.clone(), e);
+        fov = blend.fov + (fov - blend.fov) * e;
+      }
+    }
     if (cam.fov !== fov || cam.near !== cam.userData.near) {
       cam.fov = fov;
       cam.userData.near = cam.near;
       cam.updateProjectionMatrix();
     }
+  }
+
+  /** Four shots that follow the autopilot car, changing every 7–9 seconds. */
+  private cinematicCamera(dt: number) {
+    const v = this.v;
+    const cam = this.camera;
+    const eye = this.car?.eye ?? new THREE.Vector3(-0.35, 1.13, 0.22);
+    this.shotTime += dt;
+    if (this.shotTime >= this.shotLength) {
+      this.shotTime = 0;
+      this.shotIndex = (this.shotIndex + 1) % SHOT_COUNT;
+      this.shotLength = 7 + Math.random() * 2;
+    }
+    const t = this.shotTime / this.shotLength;
+    const previous = shot((this.shotIndex + SHOT_COUNT - 1) % SHOT_COUNT, 1, eye);
+    let s = shot(this.shotIndex, t, eye);
+    const BLEND = 1.7;
+    // exterior shots swing into each other; going in or out of the cabin dips through dark
+    if (!s.interior && !previous.interior && this.shotTime < BLEND) s = blendShots(previous, s, this.shotTime / BLEND);
+    else if (s.interior || previous.interior) {
+      if (this.shotTime < 0.35) this.fade = Math.max(this.fade, 1 - this.shotTime / 0.35);
+    }
+    const next = shot((this.shotIndex + 1) % SHOT_COUNT, 0, eye);
+    if (s.interior !== next.interior) this.fade = Math.max(this.fade, 1 - (this.shotLength - this.shotTime) / 0.35);
+
+    this.shotHeading = lerpAngle(this.shotHeading, v.h, Math.min(1, dt * (s.interior ? 30 : 3.5)));
+    const heading = s.interior ? v.h : this.shotHeading;
+    const narrow = !s.interior && cam.aspect < 1 ? 1.4 : 1;
+    const car = new THREE.Vector3(v.x, v.y, v.z);
+    const up = new THREE.Vector3(0, 1, 0);
+    const lift = s.interior ? this.settings.rideHeight + v.heave : 0;
+    cam.position.set(s.pos.x * narrow, s.pos.y + lift, s.pos.z * narrow).applyAxisAngle(up, heading).add(car);
+    cam.lookAt(s.look.clone().applyAxisAngle(up, heading).add(car).setY(v.y + s.look.y + lift));
+    cam.near = s.interior ? 0.05 : 0.2;
+    cam.userData.shotFov = s.fov;
+    this.shotInterior = s.interior;
   }
 
   private updatePath() {
@@ -1419,6 +1714,11 @@ export class Engine {
       room: { role: this.net.role, code: this.net.code, players: [...this.net.players.values()], status: this.net.status, transport: this.net.transport },
       chat: this.chat,
       fps: Math.round(this.fps),
+      demo: this.demo,
+      pending: this.pendingMap,
+      pos: { x: v.x, z: v.z, h: v.h },
+      friends: [...this.remotes.values()].filter((r) => r.cur).map((r) => ({ x: r.cur![0], z: r.cur![2], name: r.info.name })),
+      traffic: this.traffic.positions(),
     };
     this.listeners.forEach((l) => l(hud));
   }
@@ -1433,5 +1733,6 @@ export class Engine {
     this.views.forEach((v) => v.rt.dispose());
     this.renderer.dispose();
     this.renderer.domElement.remove();
+    this.fadeEl.remove();
   }
 }

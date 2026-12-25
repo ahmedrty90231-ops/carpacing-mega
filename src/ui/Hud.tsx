@@ -5,6 +5,7 @@ import { hudLayout } from "../game/hudLayout";
 import { touchInput } from "../game/input";
 import { setSettings, type Settings } from "../game/settings";
 import { Dial } from "./Gauges";
+import { BigMap, MiniMap } from "./MiniMap";
 import { ArrowPad, Handbrake, Pedals, Selector, SteeringWheel } from "./TouchControls";
 
 export function toggleFullscreen() {
@@ -173,6 +174,8 @@ export default function Hud({ hud, engine, settings, onMenu }: { hud: HudData; e
   }, [hud.toast?.id]);
 
   const view = useViewport();
+  const [mapOpen, setMapOpen] = useState(false);
+  const mapSize = compact ? Math.round(Math.max(76, Math.min(104, view.height * 0.24))) : 148;
   const layout = hudLayout({ ...view, touch, manual, camera: hud.camera, arrows: settings.controls === "arrows" });
   const dial = `${layout.dial}px`;
   const spec = CAR_SPECS[settings.car];
@@ -187,7 +190,10 @@ export default function Hud({ hud, engine, settings, onMenu }: { hud: HudData; e
     <div className="pointer-events-none absolute inset-0" style={{ padding: "env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)" }}>
       <div className="relative h-full w-full">
         {/* top bar */}
-        <div className="absolute inset-x-1.5 top-1 flex items-start justify-between gap-2">
+        <div className="absolute top-1 left-1.5">
+          <MiniMap hud={hud} size={mapSize} onOpen={() => setMapOpen(true)} />
+        </div>
+        <div className="absolute top-1 right-1.5 flex flex-wrap items-start justify-between gap-1" style={{ left: mapSize + 14 }}>
           <div className="glass flex gap-1 rounded-xl p-1">
             <TopButton title="Меню (Esc)" onClick={onMenu}>☰</TopButton>
             <TopButton title="Камера (V)" onClick={() => engine.cycleCamera()}>
@@ -241,7 +247,7 @@ export default function Hud({ hud, engine, settings, onMenu }: { hud: HudData; e
         </div>
 
         {/* left column: chat and mission */}
-        <div className="absolute top-12 left-2 flex flex-col gap-1.5">
+        <div className="absolute left-2 flex flex-col gap-1.5" style={{ top: mapSize + 10 }}>
           {hud.room.role && <Chat hud={hud} engine={engine} />}
           {hud.room.status === "reconnecting" && (
             <div className="glass rounded-lg px-2 py-1 text-xs font-semibold" style={{ color: "var(--accent)" }}>⟳ Переподключение…</div>
@@ -261,7 +267,7 @@ export default function Hud({ hud, engine, settings, onMenu }: { hud: HudData; e
 
         {/* drift score */}
         {settings.drift && !m && (
-          <div className="absolute top-12 right-2 text-right">
+          <div className="absolute top-20 right-2 text-right sm:top-12">
             <div className="glass inline-block min-w-32 rounded-xl px-3 py-1">
               <div className="text-[10px] font-semibold tracking-widest" style={{ color: "var(--muted)" }}>
                 ДРИФТ-СЧЁТ · РЕКОРД {hud.drift.best}
@@ -324,6 +330,8 @@ export default function Hud({ hud, engine, settings, onMenu }: { hud: HudData; e
           </div>
           {touch && <Pedals hud={hud} manual={manual} compact={compact} />}
         </div>
+
+        {mapOpen && <BigMap hud={hud} engine={engine} onClose={() => setMapOpen(false)} />}
 
         {m && m.status !== "run" && (
           <div className="pointer-events-auto absolute inset-0 flex items-center justify-center bg-black/35">

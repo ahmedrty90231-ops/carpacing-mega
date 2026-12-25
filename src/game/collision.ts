@@ -135,3 +135,37 @@ export function rayCast(ox: number, oz: number, dx: number, dz: number, y: numbe
   }
   return t0;
 }
+
+/** Spatial hash over the static colliders, so that a big city costs as little as a car park. */
+export class ColliderGrid {
+  private cells = new Map<number, Collider[]>();
+  private static CELL = 20;
+  private key(i: number, j: number) {
+    return (i + 512) * 1024 + (j + 512);
+  }
+  push(...list: Collider[]) {
+    const s = ColliderGrid.CELL;
+    for (const c of list) {
+      const r = c.type === "circle" ? c.r : Math.hypot(c.hw, c.hl);
+      for (let i = Math.floor((c.x - r) / s); i <= Math.floor((c.x + r) / s); i++) {
+        for (let j = Math.floor((c.z - r) / s); j <= Math.floor((c.z + r) / s); j++) {
+          const k = this.key(i, j);
+          const cell = this.cells.get(k);
+          if (cell) cell.push(c);
+          else this.cells.set(k, [c]);
+        }
+      }
+    }
+  }
+  /** Every collider that may lie within `radius` of the point. */
+  near(x: number, z: number, radius: number): Collider[] {
+    const s = ColliderGrid.CELL;
+    const out = new Set<Collider>();
+    for (let i = Math.floor((x - radius) / s); i <= Math.floor((x + radius) / s); i++) {
+      for (let j = Math.floor((z - radius) / s); j <= Math.floor((z + radius) / s); j++) {
+        this.cells.get(this.key(i, j))?.forEach((c) => out.add(c));
+      }
+    }
+    return [...out];
+  }
+}
