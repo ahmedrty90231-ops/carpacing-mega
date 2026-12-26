@@ -6,7 +6,11 @@ import { buildProceduralModel, type ProcId } from "./carBodies";
 import { CAR_SPECS } from "./carSpecs";
 import { CAR_IDS, type CarId, type RoofType, type Settings } from "./settings";
 import { TRACK } from "./physics";
-import { loadDetailed } from "./models";
+import { loadDetailed, type DetailedId } from "./models";
+import { assignZones, buildKit, buildRim, disposeKit, exhaustPoints, findMirror, measure, zoneMaterial, ZONE, type Measure, type Mirror } from "./bodykit";
+import { planeNormal } from "./geo";
+import { cleanTune, type Tune } from "./tuning";
+import { tuneOf } from "./settings";
 import { Driver } from "./driver";
 import { headlightTexture } from "./world";
 
@@ -61,7 +65,9 @@ interface Template {
 const cache = new Map<CarId, Promise<Template>>();
 
 type GlbId = "ferrari" | "concept";
-const isProc = (id: CarId): id is ProcId => id === "priora" || id === "m5" || id === "cls63";
+const isDetailed = (id: CarId): id is DetailedId => id !== "ferrari" && id !== "concept";
+/** procedural stand-in used when a file really cannot be loaded */
+const STAND_IN: Record<DetailedId, ProcId> = { priora: "priora", m5: "m5", cls63: "cls63", supra: "cls63", porsche911: "m5" };
 
 const WHEEL_NAMES: Record<GlbId, string[]> = {
   ferrari: ["wheel_fl", "wheel_fr", "wheel_rl", "wheel_rr"],
@@ -143,19 +149,23 @@ function rig(scene: THREE.Object3D, id: GlbId): Template {
 }
 
 async function loadTemplate(id: CarId, onProgress?: (p: number) => void): Promise<Template> {
-  if (isProc(id)) {
+  if (isDetailed(id)) {
     try {
-      return await loadDetailed(id, gltfLoader, onProgress);
+      // one retry covers a dropped connection
+      return await loadDetailed(id, gltfLoader, onProgress).catch(() => loadDetailed(id, gltfLoader, onProgress));
     } catch (e) {
-      console.warn("GLB model unavailable, building a procedural one", e);
-      return buildProceduralModel(id);
+      console.error(`[GLB ${id}] model unavailable, building a procedural one: ${e instanceof Error ? e.message : String(e)}`, e);
+      cache.delete(id); // try the file again next time
+      const t = buildProceduralModel(STAND_IN[id]);
+      t.root.userData.standIn = true;
+      return t;
     }
   }
   const url =
     id === "ferrari" ? `${THREE_REPO}/models/gltf/ferrari.glb` : `${KHRONOS}/CarConcept/glTF-Binary/CarConcept.glb`;
   const total = id === "ferrari" ? 1681572 : 11778688;
   const gltf = await gltfLoader.loadAsync(url, (e) => onProgress?.(Math.min(1, e.loaded / (e.total || total))));
-  const t = rig(gltf.scene, id);
+  const t = rig(gltf.scene, id as GlbId);
   if (id === "ferrari") {
     addFerrariRoof(t.root);
     // baked contact shadow from the official three.js example
@@ -173,10 +183,65 @@ async function loadTemplate(id: CarId, onProgress?: (p: number) => void): Promis
   return t;
 }
 
+/** One-time analysis of a freshly loaded model: cabin zones, stock mirror, body dimensions. */
+function prepare(t: Template, id: CarId) {
+  const root = t.root;
+  const step = (name: string, fn: () => void) => {
+    try {
+      fn();
+    } catch (e) {
+      console.error(`[GLB ${id}] preparation "${name}" failed: ${e instanceof Error ? e.message : String(e)}`, e);
+    }
+  };
+  if (!isDetailed(id)) step("steering pivot", () => repivotWheel(root));
+  const eye = new THREE.Vector3(...((root.userData.eye as [number, number, number] | undefined) ?? [-0.36, 1, 0.24]));
+  if (!root.userData.eye) {
+    const wheel = root.getObjectByName("steering_wheel");
+    if (wheel) {
+      root.updateMatrixWorld(true);
+      const w = wheel.getWorldPosition(new THREE.Vector3());
+      // low enough to keep the header and the mirror out of the way
+      eye.set(w.x, THREE.MathUtils.clamp(w.y + 0.25, 0.94, 1.03), w.z + 0.55);
+    }
+    root.userData.eye = eye.toArray();
+  }
+  step("body measurements", () => (root.userData.measure = measure(root)));
+  step("rear-view mirror", () => (root.userData.mirror = findMirror(root, eye)));
+  step("interior zones", () => assignZones(root, eye));
+  return t;
+}
+
+/** Give a sample model's steering wheel a pivot in the middle of the rim, Y along the column. */
+function repivotWheel(root: THREE.Group) {
+  const node = root.getObjectByName("steering_wheel") ?? root.getObjectByName("InteriorSteeringCylinder");
+  if (!node) return;
+  root.updateMatrixWorld(true);
+  const box = new THREE.Box3().setFromObject(node);
+  const points: THREE.Vector3[] = [];
+  node.traverse((o) => {
+    const m = o as THREE.Mesh;
+    if (!m.isMesh) return;
+    const p = m.geometry.attributes.position;
+    for (let i = 0; i < p.count; i++) points.push(new THREE.Vector3().fromBufferAttribute(p, i).applyMatrix4(m.matrixWorld));
+  });
+  const axis = planeNormal(new THREE.BufferGeometry().setFromPoints(points));
+  if (axis.z < 0.6) axis.set(0, 0.35, 0.94).normalize();
+  const pivot = new THREE.Group();
+  pivot.name = "steering_wheel";
+  box.getCenter(pivot.position);
+  pivot.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), axis);
+  pivot.userData.radius = (box.max.x - box.min.x) / 2;
+  node.name = "steering_mesh";
+  const chassis = root.getObjectByName("chassis")!;
+  chassis.add(pivot);
+  chassis.updateMatrixWorld(true);
+  pivot.attach(node);
+}
+
 export function getTemplate(id: CarId, onProgress?: (p: number) => void) {
   let p = cache.get(id);
   if (!p) {
-    p = loadTemplate(id, onProgress);
+    p = loadTemplate(id, onProgress).then((t) => prepare(t, id));
     p.catch(() => cache.delete(id));
     cache.set(id, p);
   }
@@ -284,10 +349,8 @@ function addFerrariRoof(root: THREE.Group) {
 // ------------------------------------------------------------------ car instance
 export interface Look {
   paint: string;
-  rim: string;
-  tint: number;
   roof: RoofType;
-  antichrome: boolean;
+  tune: Tune;
 }
 
 export interface Pose {
@@ -378,6 +441,28 @@ export class CarVisual {
   private owned: THREE.Material[] = [];
   private driver: Driver | null = null;
   private beam: THREE.Mesh;
+  private zones = { value: Array.from({ length: 6 }, () => new THREE.Vector4()) };
+  private headliner = { value: new THREE.Vector4() };
+  private measured: Measure | null;
+  private kit: THREE.Group | null = null;
+  private kitKey = "";
+  private extras: THREE.Object3D[] = [];
+  private extraMats: THREE.Material[] = [];
+  private calipers: { mesh: THREE.Mesh; stock: THREE.Material }[] = [];
+  private tyreSize: { r: number; face: number }[] = [];
+  private pivotHome: number[] = [];
+  private offset = 0;
+  private headTint = "";
+  private flames: THREE.Sprite[] = [];
+  private flameTime = 0;
+  private door: THREE.Object3D | null = null;
+  private doorOpen = false;
+  private doorAngle = 0;
+  private stitch: THREE.MeshStandardMaterial | null = null;
+  private ambient: THREE.Group | null = null;
+  private ambientMat = new THREE.MeshBasicMaterial({ toneMapped: false });
+  private mirror: THREE.Group | null = null;
+  private mirrorFace = new THREE.MeshBasicMaterial({ color: 0x223040 });
   /** half width between the rear tyres */
   readonly rearTrack: number;
 
@@ -407,6 +492,14 @@ export class CarVisual {
     // double sided: pillars, roof and open shells stay solid when seen from inside
     this.paintMat = new THREE.MeshPhysicalMaterial({ metalness: 0.65, roughness: 0.38, clearcoat: 1, clearcoatRoughness: 0.03, side: THREE.DoubleSide });
     this.chromeMat = new THREE.MeshStandardMaterial({ metalness: 1 });
+    // the inner side of the roof shell is the headliner
+    this.paintMat.onBeforeCompile = (shader) => {
+      shader.uniforms.uLiner = this.headliner;
+      shader.vertexShader = shader.vertexShader.replace("#include <common>", "#include <common>\nvarying float vCarY;").replace("#include <begin_vertex>", "#include <begin_vertex>\nvCarY = position.y;");
+      shader.fragmentShader = shader.fragmentShader
+        .replace("#include <common>", "#include <common>\nuniform vec4 uLiner;\nvarying float vCarY;")
+        .replace("#include <map_fragment>", "#include <map_fragment>\nif (!gl_FrontFacing && uLiner.a > 0.5 && vCarY > 1.0) diffuseColor.rgb = uLiner.rgb;");
+    };
     this.rimMat = new THREE.MeshStandardMaterial({ metalness: 1, roughness: 0.28 });
     this.glassMat = new THREE.MeshPhysicalMaterial({ metalness: 0.2, roughness: 0.02, transparent: true, depthWrite: false, side: THREE.DoubleSide });
     this.model.traverse((o) => {
@@ -440,7 +533,8 @@ export class CarVisual {
     this.model.traverse((o) => {
       if (o.name === "hardtop") this.hardTop.push(o);
     });
-    this.setLook(look);
+    this.measured = (source.userData.measure as Measure | undefined) ?? null;
+    this.setupExtras(source);
 
     const pos = source.userData.lamps as { head: number[]; tail: number[]; reverse: number[] } | undefined;
     const lowY = id === "concept" ? 0.7 : 0.66;
@@ -470,6 +564,7 @@ export class CarVisual {
     this.beam.visible = false;
     this.root.add(this.beam);
 
+    this.setLook(look);
     this.seatDriver();
     this.rearTrack = Math.abs(this.pivots[2].position.x) || 0.8;
 
@@ -497,8 +592,184 @@ export class CarVisual {
       const size = new THREE.Box3().setFromObject(wheel).getSize(new THREE.Vector3());
       radius = size.x / 2;
     }
-    this.driver = new Driver(centre, axis.normalize(), THREE.MathUtils.clamp(radius || 0.17, 0.14, 0.2), this.eye);
+    this.driver = new Driver(centre, axis.normalize(), THREE.MathUtils.clamp(radius ? radius * 0.92 : 0.17, 0.14, 0.19), this.eye, wheel, this.steeringSign);
     this.chassis.add(this.driver.group);
+  }
+
+  /** Everything the garage can change that needs its own objects or materials. */
+  private setupExtras(source: THREE.Object3D) {
+    this.model.updateMatrixWorld(true);
+    // interior materials with paintable zones
+    const made = new Map<THREE.Material, THREE.Material>();
+    this.model.traverse((o) => {
+      const m = o as THREE.Mesh;
+      if (!m.isMesh || !m.geometry.attributes.zone) return;
+      const src = m.material as THREE.MeshStandardMaterial;
+      if (!src.isMeshStandardMaterial) return;
+      let mat = made.get(src);
+      if (!mat) {
+        mat = zoneMaterial(src, this.zones);
+        made.set(src, mat);
+        this.extraMats.push(mat);
+      }
+      m.material = mat;
+    });
+    this.door = this.model.getObjectByName("door_l") ?? null;
+    this.pivotHome = this.pivots.map((p) => p.position.x);
+    this.pivots.forEach((pivot, i) => {
+      const box = new THREE.Box3().setFromObject(this.spins[i]);
+      const r = (box.max.y - box.min.y) / 2;
+      const face = Math.max(Math.abs(box.max.x - pivot.position.x), Math.abs(box.min.x - pivot.position.x));
+      this.tyreSize.push({ r: THREE.MathUtils.clamp(r || 0.33, 0.25, 0.42), face: face || 0.12 });
+      pivot.children.forEach((c) => {
+        if (c === this.spins[i]) return;
+        c.traverse((o) => {
+          const m = o as THREE.Mesh;
+          if (m.isMesh) this.calipers.push({ mesh: m, stock: m.material as THREE.Material });
+        });
+      });
+    });
+    // steering wheel stitching
+    const wheel = this.steeringWheel;
+    if (wheel?.userData.radius) {
+      this.stitch = new THREE.MeshStandardMaterial({ roughness: 0.6 });
+      this.extraMats.push(this.stitch);
+      const r = wheel.userData.radius as number;
+      const ring = new THREE.Mesh(new THREE.TorusGeometry(r * 0.9, 0.0045, 6, 72), this.stitch);
+      ring.rotation.x = Math.PI / 2;
+      ring.position.y = 0.022 * -this.steeringSign;
+      ring.visible = false;
+      ring.name = "stitch";
+      wheel.add(ring);
+    }
+    // ambient light strips on the doors and under the dashboard
+    const e = this.eye;
+    this.ambient = new THREE.Group();
+    for (const s of [-1, 1]) {
+      const strip = new THREE.Mesh(new THREE.BoxGeometry(0.006, 0.006, 0.42), this.ambientMat);
+      strip.position.set(s * 0.72, e.y - 0.34, e.z - 0.42);
+      this.ambient.add(strip);
+      const foot = new THREE.Mesh(new THREE.BoxGeometry(0.3, 0.008, 0.008), this.ambientMat);
+      foot.position.set(s * 0.36, e.y - 0.3, e.z - 0.56);
+      this.ambient.add(foot);
+    }
+    const dash = new THREE.Mesh(new THREE.BoxGeometry(1.1, 0.005, 0.005), this.ambientMat);
+    dash.position.set(0, e.y - 0.4, e.z - 0.6);
+    this.ambient.add(dash);
+    this.chassis.add(this.ambient);
+    // live rear-view mirror in place of the stock one
+    const spot = source.userData.mirror as Mirror | undefined;
+    if (spot) {
+      const group = new THREE.Group();
+      group.position.set(spot.x, spot.y, spot.z + 0.006);
+      group.lookAt(e.x * 0.5, e.y, e.z); // turned a little towards the driver
+      const shell = new THREE.Mesh(new THREE.BoxGeometry(spot.w + 0.018, spot.h + 0.018, 0.024), new THREE.MeshStandardMaterial({ color: 0x0d0e10, roughness: 0.5 }));
+      shell.position.z = -0.013;
+      const geo = new THREE.PlaneGeometry(spot.w, spot.h);
+      const uv = geo.attributes.uv as THREE.BufferAttribute;
+      for (let i = 0; i < uv.count; i++) uv.setX(i, 1 - uv.getX(i));
+      const glass = new THREE.Mesh(geo, this.mirrorFace);
+      glass.layers.set(2); // never seen by the mirror cameras themselves
+      group.add(shell, glass);
+      this.chassis.add(group);
+      this.mirror = group;
+      this.extraMats.push(shell.material as THREE.Material, this.mirrorFace);
+    }
+    const flame = new THREE.SpriteMaterial({ map: GLOW, color: 0xff7a1a, blending: THREE.AdditiveBlending, depthWrite: false, transparent: true });
+    this.extraMats.push(flame);
+    for (let i = 0; i < 4; i++) {
+      const s = new THREE.Sprite(flame);
+      s.visible = false;
+      this.chassis.add(s);
+      this.flames.push(s);
+    }
+  }
+
+  /** Show the live picture in the mirror; false when this car has no mirror of its own. */
+  setMirror(texture: THREE.Texture | null) {
+    if (!this.mirror) return false;
+    if (this.mirrorFace.map !== texture) {
+      this.mirrorFace.map = texture;
+      this.mirrorFace.color.set(texture ? 0xffffff : 0x223040);
+      this.mirrorFace.needsUpdate = true;
+    }
+    return true;
+  }
+
+  get hasDoor() {
+    return !!this.door;
+  }
+
+  setDoor(open: boolean) {
+    this.doorOpen = open;
+  }
+
+  /** Short flash out of the tail pipes. */
+  backfire() {
+    this.flameTime = 0.16;
+  }
+
+  private applyTune(t: Tune) {
+    const zone = (i: number, hex: string) => {
+      const c = new THREE.Color(hex || "#000000");
+      this.zones.value[i].set(c.r, c.g, c.b, hex ? 1 : 0);
+    };
+    zone(ZONE.seats, t.seats);
+    zone(ZONE.doors, t.doors);
+    zone(ZONE.console, t.console);
+    zone(ZONE.headliner, t.headliner);
+    zone(ZONE.rim, t.wheelRim);
+    this.headliner.value.copy(this.zones.value[ZONE.headliner]);
+    const ring = this.steeringWheel?.getObjectByName("stitch");
+    if (ring) ring.visible = !!t.stitch;
+    if (t.stitch) this.stitch?.color.set(t.stitch);
+    if (this.ambient) this.ambient.visible = !!t.ambient;
+    if (t.ambient) this.ambientMat.color.set(t.ambient);
+    this.offset = t.offset;
+    this.headTint = t.headTint;
+
+    // wheels
+    this.extras.forEach((o) => o.removeFromParent());
+    this.extras = [];
+    this.calipers.forEach((c) => (c.mesh.material = c.stock));
+    let caliperMat: THREE.MeshStandardMaterial | null = null;
+    if (t.caliper) {
+      caliperMat = new THREE.MeshStandardMaterial({ color: t.caliper, roughness: 0.35, metalness: 0.3 });
+      this.extraMats.push(caliperMat);
+      this.calipers.forEach((c) => (c.mesh.material = caliperMat!));
+    }
+    this.pivots.forEach((pivot, i) => {
+      const side = i % 2 === 0 ? -1 : 1;
+      const { r, face } = this.tyreSize[i];
+      this.spins[i].traverse((o) => {
+        const m = o as THREE.Mesh;
+        if (m.isMesh && m.userData.tyre === undefined && this.model.userData.detailed) m.visible = !t.rimStyle;
+      });
+      if (t.rimStyle) {
+        const rim = buildRim(t.rimStyle, r * 0.72, this.rimMat, side);
+        rim.position.x = side * (face - 0.012);
+        this.spins[i].add(rim);
+        this.extras.push(rim);
+      }
+      if (caliperMat && (t.rimStyle || !this.calipers.length)) {
+        const arc = new THREE.Mesh(new THREE.TorusGeometry(r * 0.52, 0.024, 8, 16, 1.2), caliperMat);
+        arc.rotation.set(0, Math.PI / 2, -0.6);
+        arc.position.x = side * (face + 0.026);
+        pivot.add(arc);
+        this.extras.push(arc);
+      }
+    });
+
+    // body kit is rebuilt only when one of its own settings changed
+    const key = JSON.stringify([t.spoiler, t.splitter, t.skirts, t.diffuser, t.vents, t.trim, t.tips, t.plate, t.region]);
+    if (key !== this.kitKey && this.measured) {
+      this.kitKey = key;
+      if (this.kit) disposeKit(this.kit);
+      this.kit = buildKit(this.measured, t, this.paintMat);
+      this.chassis.add(this.kit);
+      const tips = exhaustPoints(this.measured, t.tips);
+      this.flames.forEach((f, i) => f.position.copy(tips[i % tips.length]).add(new THREE.Vector3(0, 0, 0.16)));
+    }
   }
 
   /** Clearer glass when looking out from the driver seat; the driver's head is hidden there. */
@@ -508,16 +779,18 @@ export class CarVisual {
   }
 
   setLook(look: Look) {
-    this.tintValue = look.tint;
+    const t = look.tune;
+    this.tintValue = t.tint;
     this.paintMat.color.set(look.paint);
     this.atlas.forEach((c) => c.value.set(look.paint));
-    this.rimMat.color.set(look.rim || STOCK_RIM);
-    this.rims.forEach((r) => (r.mesh.material = look.rim ? this.rimMat : r.stock));
-    this.glassMat.color.set(0x9fb4bd).lerp(new THREE.Color(0x05070a), look.tint);
-    this.glassMat.opacity = 0.16 + look.tint * 0.75;
-    this.chromeMat.color.set(look.antichrome ? 0x0c0d10 : 0xdfe4ea);
-    this.chromeMat.roughness = look.antichrome ? 0.28 : 0.12;
+    this.rimMat.color.set(t.rim || STOCK_RIM);
+    this.rims.forEach((r) => (r.mesh.material = t.rim ? this.rimMat : r.stock));
+    this.glassMat.color.set(0x9fb4bd).lerp(new THREE.Color(0x05070a), t.tint);
+    this.glassMat.opacity = 0.16 + t.tint * 0.75;
+    this.chromeMat.color.set(t.trim === "black" ? 0x0c0d10 : 0xdfe4ea);
+    this.chromeMat.roughness = t.trim === "black" ? 0.28 : 0.12;
     this.hardTop.forEach((o) => (o.visible = look.roof !== "cabrio"));
+    this.applyTune(t);
   }
 
   setPose(p: Pose) {
@@ -542,6 +815,7 @@ export class CarVisual {
     const cam = (p.camber * Math.PI) / 180;
     for (let i = 0; i < 4; i++) {
       const isLeft = i % 2 === 0;
+      this.pivots[i].position.x = this.pivotHome[i] + (isLeft ? -this.offset : this.offset);
       this.pivots[i].rotation.set(0, i === 0 ? left : i === 1 ? right : 0, isLeft ? -cam : cam);
       this.spins[i].rotation.x = -(i < 2 ? p.spinF : p.spinR);
     }
@@ -549,11 +823,23 @@ export class CarVisual {
       const q = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), this.steeringSign * p.steer * ((450 * Math.PI) / 180));
       this.steeringWheel.quaternion.copy(this.steeringBase).multiply(q);
     }
+    this.doorAngle += ((this.doorOpen ? -1.1 : 0) - this.doorAngle) * Math.min(1, p.dt * 7);
+    if (this.door) this.door.rotation.y = this.doorAngle;
+    this.flameTime = Math.max(0, this.flameTime - p.dt);
+    const tips = this.flames.length;
+    for (let i = 0; i < tips; i++) {
+      const f = this.flames[i];
+      f.visible = this.flameTime > 0 && Math.random() < 0.8;
+      f.scale.setScalar(0.18 + Math.random() * 0.24);
+    }
     this.driver?.update(p.steer * ((450 * Math.PI) / 180), p.steer, p.dt);
   }
 
   setLamps(s: LampState, night: boolean) {
-    this.lamps.head.forEach((l) => (l.visible = s.head));
+    this.lamps.head.forEach((l) => {
+      l.visible = s.head;
+      l.material.color.set(this.headTint || 0xfff0cf);
+    });
     this.lamps.tail.forEach((l) => (l.visible = s.head && night));
     this.lamps.brake.forEach((l) => (l.visible = s.brake));
     this.lamps.reverse.forEach((l) => (l.visible = s.reverse));
@@ -571,6 +857,10 @@ export class CarVisual {
       m.emissive.set(0xfff1d0);
       m.emissiveMap = m.map;
       m.emissiveIntensity = s.head ? 0.85 : 0.03;
+      if (this.headTint) {
+        m.emissive.set(this.headTint);
+        m.emissiveIntensity = s.head ? 1.2 : 0.3;
+      }
     }
   }
 
@@ -581,12 +871,15 @@ export class CarVisual {
     this.glassMat.dispose();
     this.chromeMat.dispose();
     this.owned.forEach((m) => m.dispose());
+    this.extraMats.forEach((m) => m.dispose());
+    if (this.kit) disposeKit(this.kit);
     this.beam.geometry.dispose();
     (this.beam.material as THREE.Material).dispose();
   }
 }
 
-export const lookOf = (s: Settings): Look => ({ paint: s.paint, rim: s.rim, tint: s.tint, roof: s.roof, antichrome: s.antichrome });
+export const lookOf = (s: Settings): Look => ({ paint: s.paint, roof: s.roof, tune: tuneOf(s) });
+export const remoteLook = (p: { paint: string; roof?: RoofType; tune?: unknown }): Look => ({ paint: p.paint, roof: p.roof ?? "coupe", tune: cleanTune(p.tune) });
 
 // ------------------------------------------------------------------ procedural cars
 type BodyType = "sedan" | "suv" | "hatch";
@@ -695,9 +988,9 @@ export function proceduralCar(color: string, type: BodyType = "sedan"): THREE.Gr
 export async function createCar(id: CarId, look: Look, onProgress?: (p: number) => void): Promise<CarVisual> {
   try {
     const t = await getTemplate(id, onProgress);
-    return new CarVisual(id, t.root, look);
+    return new CarVisual(t.root.userData.standIn ? "fallback" : id, t.root, look);
   } catch (e) {
-    console.warn("Car model failed to load, using fallback", e);
+    console.error(`[GLB ${id}] car could not be built, using the fallback body: ${e instanceof Error ? e.message : String(e)}`, e);
     return new CarVisual("fallback", proceduralCar(look.paint), look);
   }
 }

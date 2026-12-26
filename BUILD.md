@@ -3,7 +3,7 @@
 Нужен Node.js 22.12+. Все команды выполняются из корня проекта, если не сказано иное.
 
 > Модель Ferrari/GT Concept, HDR-окружение и Draco-декодер загружаются из интернета
-> (GitHub, gstatic). Нативным сборкам нужен интернет; Priora, M5 и CLS 63 лежат в `public/models`
+> (GitHub, gstatic). Нативным сборкам нужен интернет; Priora, M5 F90, CLS 63, Supra Mk4 и Porsche 911 лежат в `public/models`
 > (копируются в `dist/models`); если файл не загрузился, строится упрощённый кузов.
 
 ## Веб (Vercel)
@@ -16,8 +16,9 @@ Vercel: Framework `Vite`, Build Command `npm run build`, Output Directory `dist`
 
 ## Мультиплеер
 
-Сигналинг идёт через публичные MQTT-брокеры по WSS (EMQX, HiveMQ, Mosquitto), данные — по
-WebRTC DataChannel. Если канал не открылся за 6 с, координаты и чат идут через MQTT.
+Сигналинг идёт через публичные MQTT-брокеры по WSS (EMQX, HiveMQ, Mosquitto). Гость сразу
+синхронизируется через MQTT, а WebRTC (данные и голос) поднимается в фоне и перехватывает поток.
+Микрофон работает только по HTTPS или на localhost.
 Свой TURN-сервер (необязательно): скопируйте `.env.example` в `.env`, заполните
 `VITE_TURN_URL`, `VITE_TURN_USER`, `VITE_TURN_PASS` и пересоберите проект.
 

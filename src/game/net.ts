@@ -1,17 +1,20 @@
 /**
  * Serverless multiplayer. Public MQTT brokers (WebSocket) carry the signalling in the topic
- * grand-parking/v1/<code>; game data goes over a WebRTC DataChannel. When the channel does
- * not open within 6 s the same messages are relayed through that MQTT topic instead.
+ * grand-parking/v1/<code>. A guest is admitted and synchronised over MQTT at once; WebRTC is
+ * raised in the background and takes over (data and voice) as soon as its channel opens.
  * The host is the authority for room settings and relays guests to each other (star).
  */
 import mqtt, { type MqttClient } from "mqtt";
 import type { CarId, MapId, RoofType, TimeOfDay } from "./settings";
+import type { Tune } from "./tuning";
 
 export const MAX_PLAYERS = 8;
 export const BROKERS = ["wss://broker.emqx.io:8084/mqtt", "wss://broker.hivemq.com:8884/mqtt", "wss://test.mosquitto.org:8081/mqtt"];
 const TOPIC = "grand-parking/v1/";
-const BROKER_TIMEOUT = 4000;
-const CHANNEL_TIMEOUT = 6000;
+const BROKER_TIMEOUT = 8000;
+/** how long a guest waits for the host, and how often it repeats the request */
+const JOIN_TIMEOUT = 15000;
+const JOIN_REPEAT = 2500;
 /** ms between relayed position updates (≈14 Hz) */
 const RELAY_STEP = 72;
 const PING_EVERY = 2000;
@@ -39,6 +42,8 @@ interface Signal {
   m?: Msg;
   /** a would-be host checking whether the code is in use */
   probe?: boolean;
+  /** the guest introducing itself */
+  p?: PlayerInfo;
   /** deliberate goodbye (the MQTT last will lacks it) */
   bye?: boolean;
 }
@@ -46,13 +51,14 @@ interface Signal {
 /** Connection to one other participant. */
 interface Link {
   id: string;
-  pc: RTCPeerConnection;
+  /** null until the background WebRTC handshake starts */
+  pc: RTCPeerConnection | null;
+  audio: RTCRtpSender | null;
   dc: RTCDataChannel | null;
   relay: boolean;
   ready: boolean;
   missed: number;
   created: number;
-  timer: number;
   /** candidates that arrived before the remote description */
   pending: RTCIceCandidateInit[];
 }
@@ -62,18 +68,16 @@ export interface PlayerInfo {
   name: string;
   car: CarId;
   paint: string;
-  rim: string;
-  tint: number;
   roof?: RoofType;
-  antichrome?: boolean;
+  tune?: Tune;
 }
 
 /** Compact state snapshot: [x,y,z,h,steer,delta,spinF,spinR,speed,slip,pitch,roll,flags,rideHeight,camber] */
 export type Snapshot = number[];
-export const FLAG = { head: 1, brake: 2, reverse: 4, left: 8, right: 16, horn: 32 };
+export const FLAG = { head: 1, brake: 2, reverse: 4, left: 8, right: 16, horn: 32, door: 64, talk: 128 };
 
 export type Msg =
-  | { t: "hello"; p: PlayerInfo }
+  | { t: "voice"; id: string; d: string }
   | { t: "welcome"; you: string; players: PlayerInfo[]; time: TimeOfDay; map: MapId; host: [number, number, number, number]; slot: number }
   | { t: "join"; p: PlayerInfo }
   | { t: "leave"; id: string }
@@ -95,6 +99,9 @@ export interface NetHandlers {
   onWelcome: (time: TimeOfDay, map: MapId, host: [number, number, number, number], slot: number) => void;
   onClosed: (reason: string) => void;
   onStatus: (text: string) => void;
+  /** relayed voice packet; `direct` = the same speaker is already heard over WebRTC */
+  onVoice: (id: string, data: string, direct: boolean) => void;
+  onAudio: (id: string, stream: MediaStream) => void;
   hostPose: () => [number, number, number, number];
   room: () => { time: TimeOfDay; map: MapId };
 }
@@ -141,6 +148,9 @@ export class Net {
   private flusher = 0;
   private rejoining = false;
   private taken = false;
+  private voiceTrack: MediaStreamTrack | null = null;
+  /** host name of the broker in use */
+  broker = "";
   private waiting: { resolve: () => void; reject: (e: Error) => void; rejoin: boolean } | null = null;
 
   constructor(private h: NetHandlers) {
@@ -214,6 +224,7 @@ export class Net {
       if (!client) continue;
       reached = true;
       this.attach(client, code);
+      this.h.onStatus(`Брокер ${this.broker}: ждём ответа хоста…`);
       this.side = "client";
       this.code = code;
       this.me = { ...me, id: this.selfId };
@@ -241,15 +252,10 @@ export class Net {
     try {
       await new Promise<void>((resolve, reject) => {
         this.waiting = { resolve, reject, rejoin };
-        const ask = () => this.publish({ to: "host", k: "join" });
+        const ask = () => this.publish({ to: "host", k: "join", p: this.me });
         ask();
-        repeat = window.setInterval(() => (this.links.size ? clearInterval(repeat) : ask()), 1200);
-        const check = () => {
-          // once an offer arrived, leave time for the channel and the relay fallback
-          if (!this.links.size) return reject(new Error("silent"));
-          timer = window.setTimeout(() => reject(new Error("Хост не отвечает. Попробуйте ещё раз.")), CHANNEL_TIMEOUT + 6000);
-        };
-        timer = window.setTimeout(check, BROKER_TIMEOUT);
+        repeat = window.setInterval(ask, JOIN_REPEAT);
+        timer = window.setTimeout(() => reject(new Error("silent")), JOIN_TIMEOUT);
       });
     } finally {
       clearTimeout(timer);
@@ -311,6 +317,8 @@ export class Net {
 
   private attach(client: MqttClient, code: string) {
     this.client = client;
+    const options = client.options;
+    this.broker = options.hostname ?? options.host ?? "";
     const topic = TOPIC + code;
     client.on("message", (t, payload) => {
       if (this.client !== client || t !== topic) return;
@@ -344,26 +352,37 @@ export class Net {
     const link = this.links.get(s.from);
     if (link) link.missed = 0;
     switch (s.k) {
-      case "join":
+      case "join": {
         if (this.side !== "host") return;
         if (s.probe) return this.publish({ to: s.from, k: "taken" });
-        // repeated knocks while the handshake is running are ignored
-        if (link && !link.ready && Date.now() - link.created < CHANNEL_TIMEOUT) return;
-        if (link) this.drop(s.from);
+        if (!s.p) return;
+        // a repeated knock: the welcome was lost, send it again
+        if (link && Date.now() - link.created < JOIN_TIMEOUT) return this.welcome(link);
+        if (link) this.closeLink(link);
         if (this.links.size >= MAX_PLAYERS - 1) return this.publish({ to: s.from, k: "data", m: { t: "full" } });
-        void this.offer(s.from);
+        const fresh = this.createLink(s.from);
+        const known = this.players.has(s.from);
+        const player = { ...s.p, id: s.from, name: String(s.p.name).slice(0, 18) };
+        this.players.set(s.from, player);
+        this.welcome(fresh); // answer and start the MQTT sync first
+        if (!known) {
+          this.h.onJoin(player);
+          this.broadcast({ t: "join", p: player }, s.from);
+        }
+        void this.offer(fresh);
         break;
+      }
       case "taken":
         this.taken = true;
         break;
       case "offer":
-        if (this.side === "client" && this.waiting && !link && s.sdp) {
+        if (this.side === "client" && s.sdp && (s.from === this.hostId || this.waiting)) {
           this.hostId = s.from;
-          void this.answer(s.from, s.sdp);
+          void this.answer(link ?? this.createLink(s.from), s.sdp);
         }
         break;
       case "answer":
-        if (this.side === "host" && link && s.sdp && link.pc.signalingState === "have-local-offer") {
+        if (this.side === "host" && link?.pc && s.sdp && link.pc.signalingState === "have-local-offer") {
           link.pc
             .setRemoteDescription({ type: "answer", sdp: s.sdp })
             .then(() => this.flushCandidates(link))
@@ -372,7 +391,7 @@ export class Net {
         break;
       case "candidate":
         if (!link || !s.c) return;
-        if (link.pc.remoteDescription) link.pc.addIceCandidate(s.c).catch(() => {});
+        if (link.pc?.remoteDescription) link.pc.addIceCandidate(s.c).catch(() => {});
         else link.pending.push(s.c);
         break;
       case "leave": {
@@ -386,18 +405,21 @@ export class Net {
         if (s.bye || link.relay) gone();
         else
           setTimeout(() => {
-            if (link.dc?.readyState !== "open" || link.pc.connectionState !== "connected") gone();
+            if (link.dc?.readyState !== "open" || link.pc?.connectionState !== "connected") gone();
           }, 1500);
         break;
       }
-      case "data":
+      case "data": {
         if (!s.m) return;
         if (s.m.t === "full" && this.side === "client") return this.waiting?.reject(new Error("Комната заполнена (8 игроков)"));
-        if (!link) return;
-        // the other end could not use the channel: answer the same way
-        this.useRelay(link);
-        this.incoming(link, s.m);
+        let from = link;
+        if (!from && this.side === "client" && s.m.t === "welcome") {
+          this.hostId = s.from;
+          from = this.createLink(s.from);
+        }
+        if (from) this.incoming(from, s.m);
         break;
+      }
       case "ping":
         if (link) this.publish({ to: s.from, k: "pong" }, this.code, 0);
         break;
@@ -405,27 +427,32 @@ export class Net {
   }
 
   // ------------------------------------------------------------- WebRTC
+  /** A link starts on the MQTT relay, ready at once. */
   private createLink(id: string) {
-    const pc = new RTCPeerConnection(ICE);
-    const link: Link = { id, pc, dc: null, relay: false, ready: false, missed: 0, created: Date.now(), timer: 0, pending: [] };
+    const link: Link = { id, pc: null, audio: null, dc: null, relay: true, ready: true, missed: 0, created: Date.now(), pending: [] };
     this.links.set(id, link);
+    return link;
+  }
+
+  private peer(link: Link) {
+    link.pc?.close();
+    const pc = (link.pc = new RTCPeerConnection(ICE));
     pc.onicecandidate = (e) => {
-      if (e.candidate && this.links.get(id) === link) this.publish({ to: id, k: "candidate", c: e.candidate.toJSON() });
+      if (e.candidate && this.links.get(link.id) === link) this.publish({ to: link.id, k: "candidate", c: e.candidate.toJSON() });
     };
     pc.onconnectionstatechange = () => {
-      if (pc.connectionState === "failed" && this.links.get(id) === link) this.useRelay(link);
+      if (pc.connectionState === "failed") this.useRelay(link);
     };
-    // the guest decides first; the host is a little more patient
-    link.timer = window.setTimeout(() => this.useRelay(link), CHANNEL_TIMEOUT + (this.side === "host" ? 500 : 0));
-    return link;
+    pc.ontrack = (e) => this.h.onAudio(link.id, e.streams[0] ?? new MediaStream([e.track]));
+    return pc;
   }
 
   private bindChannel(link: Link, dc: RTCDataChannel) {
     link.dc = dc;
     dc.onopen = () => {
-      if (this.links.get(link.id) !== link || link.relay) return;
-      clearTimeout(link.timer);
-      this.ready(link);
+      if (this.links.get(link.id) !== link) return;
+      link.relay = false;
+      link.missed = 0;
     };
     dc.onmessage = (e) => {
       if (this.links.get(link.id) !== link) return;
@@ -436,64 +463,86 @@ export class Net {
         console.warn("bad channel message", err);
       }
     };
-    dc.onclose = () => {
-      if (this.links.get(link.id) === link) this.useRelay(link);
-    };
+    dc.onclose = () => this.useRelay(link);
   }
 
   private useRelay(link: Link) {
     if (link.relay || this.links.get(link.id) !== link) return;
-    if (link.dc?.readyState === "open" && !link.ready) return;
     link.relay = true;
     link.missed = 0;
-    clearTimeout(link.timer);
-    this.h.onStatus("Прямое соединение недоступно — играем через MQTT");
-    this.ready(link);
+    this.h.onStatus("Прямое соединение прервано — играем через MQTT");
   }
 
-  private ready(link: Link) {
-    const first = !link.ready;
-    link.ready = true;
-    // the guest introduces itself; after a switch to the relay an unanswered hello is repeated
-    if (this.side === "client" && (first || this.waiting)) this.send(link, { t: "hello", p: this.me });
-  }
-
-  private async offer(id: string) {
+  private async offer(link: Link) {
     try {
-      const link = this.createLink(id);
-      this.bindChannel(link, link.pc.createDataChannel("game"));
-      await link.pc.setLocalDescription(await link.pc.createOffer());
-      this.publish({ to: id, k: "offer", sdp: link.pc.localDescription!.sdp });
+      const pc = this.peer(link);
+      this.bindChannel(link, pc.createDataChannel("game"));
+      link.audio = pc.addTransceiver("audio", { direction: "sendrecv" }).sender;
+      if (this.voiceTrack) await link.audio.replaceTrack(this.voiceTrack);
+      await pc.setLocalDescription(await pc.createOffer());
+      this.publish({ to: link.id, k: "offer", sdp: pc.localDescription!.sdp });
     } catch (e) {
-      console.warn("offer:", e);
+      console.warn("offer:", e); // the MQTT relay keeps working
     }
   }
 
-  private async answer(id: string, sdp: string) {
+  private async answer(link: Link, sdp: string) {
     try {
-      const link = this.createLink(id);
-      link.pc.ondatachannel = (e) => this.bindChannel(link, e.channel);
-      await link.pc.setRemoteDescription({ type: "offer", sdp });
+      const pc = this.peer(link);
+      pc.ondatachannel = (e) => this.bindChannel(link, e.channel);
+      await pc.setRemoteDescription({ type: "offer", sdp });
+      const audio = pc.getTransceivers().find((t) => t.receiver.track.kind === "audio");
+      if (audio) {
+        audio.direction = "sendrecv";
+        link.audio = audio.sender;
+        if (this.voiceTrack) await audio.sender.replaceTrack(this.voiceTrack);
+      }
       this.flushCandidates(link);
-      await link.pc.setLocalDescription(await link.pc.createAnswer());
-      this.publish({ to: id, k: "answer", sdp: link.pc.localDescription!.sdp });
+      await pc.setLocalDescription(await pc.createAnswer());
+      this.publish({ to: link.id, k: "answer", sdp: pc.localDescription!.sdp });
     } catch (e) {
       console.warn("answer:", e);
     }
   }
 
   private flushCandidates(link: Link) {
-    link.pending.splice(0).forEach((c) => link.pc.addIceCandidate(c).catch(() => {}));
+    link.pending.splice(0).forEach((c) => link.pc?.addIceCandidate(c).catch(() => {}));
+  }
+
+  /** Attach (or detach) the microphone to every direct connection. */
+  setVoiceTrack(track: MediaStreamTrack | null) {
+    this.voiceTrack = track;
+    this.links.forEach((l) => void l.audio?.replaceTrack(track).catch((e) => console.warn("voice:", e)));
+  }
+
+  /** Voice as data packets for those WebRTC audio cannot reach. */
+  sendVoice(d: string) {
+    const m: Msg = { t: "voice", id: this.selfId, d };
+    const relayed = this.relayedIds();
+    if (relayed.length) this.publish({ to: relayed, k: "data", m }, this.code, 0);
+    // with three or more players the host has to pass a guest's voice on
+    if (this.side === "client" && this.players.size > 1) this.links.forEach((l) => !l.relay && this.send(l, m));
   }
 
   // ------------------------------------------------------------- game messages
   private send(link: Link, m: Msg) {
-    if (link.relay) this.publish({ to: link.id, k: "data", m }, this.code, m.t === "s" ? 0 : 1);
+    if (link.relay) this.publish({ to: link.id, k: "data", m }, this.code, m.t === "s" || m.t === "voice" ? 0 : 1);
     else if (link.dc?.readyState === "open") link.dc.send(JSON.stringify(m));
+  }
+
+  private welcome(link: Link) {
+    const others = [...this.players.values()].filter((o) => o.id !== link.id);
+    this.publish({ to: link.id, k: "data", m: { t: "welcome", you: link.id, players: [this.me, ...others], ...this.h.room(), host: this.h.hostPose(), slot: others.length + 1 } });
   }
 
   private incoming(link: Link, m: Msg) {
     const id = link.id;
+    if (m.t === "voice") {
+      const speaker = this.side === "host" ? id : m.id;
+      this.h.onVoice(speaker, m.d, speaker === id && !link.relay && !!link.audio);
+      if (this.side === "host") this.broadcast({ t: "voice", id, d: m.d }, id);
+      return;
+    }
     if (this.side === "client") {
       if (m.t !== "welcome") return this.receive(m);
       const waiting = this.waiting;
@@ -507,17 +556,6 @@ export class Net {
       if (waiting.rejoin) this.h.onRoom(m.time, m.map);
       else this.h.onWelcome(m.time, m.map, m.host, m.slot);
       waiting.resolve();
-      return;
-    }
-    if (m.t === "hello") {
-      const known = this.players.has(id);
-      const p = { ...m.p, id, name: String(m.p.name).slice(0, 18) };
-      const others = [...this.players.values()].filter((o) => o.id !== id);
-      this.send(link, { t: "welcome", you: id, players: [this.me, ...others], ...this.h.room(), host: this.h.hostPose(), slot: others.length + 1 });
-      if (known) return;
-      this.players.set(id, p);
-      this.h.onJoin(p);
-      this.broadcast({ t: "join", p }, id);
       return;
     }
     if (!this.players.has(id)) return;
@@ -578,7 +616,7 @@ export class Net {
     if (!relayed.length) return;
     // positions leave on their own ~14 Hz timer to spare the public broker
     if (m.t === "s") this.outbox.set(m.id, m);
-    else this.publish({ to: relayed, k: "data", m });
+    else this.publish({ to: relayed, k: "data", m }, this.code, m.t === "voice" ? 0 : 1);
   }
 
   private flush() {
@@ -612,9 +650,8 @@ export class Net {
   }
 
   private closeLink(l: Link) {
-    clearTimeout(l.timer);
     this.links.delete(l.id);
-    l.pc.close();
+    l.pc?.close();
   }
 
   private drop(id: string) {
@@ -652,10 +689,7 @@ export class Net {
     const links = [...this.links.values()];
     this.links.clear();
     const end = () => {
-      links.forEach((l) => {
-        clearTimeout(l.timer);
-        l.pc.close();
-      });
+      links.forEach((l) => l.pc?.close());
       client?.end();
     };
     if (delay) setTimeout(end, delay);
@@ -678,6 +712,7 @@ export class Net {
     this.status = "online";
     this.side = this.role = null;
     this.code = "";
+    this.broker = "";
     this.hostId = "";
   }
 

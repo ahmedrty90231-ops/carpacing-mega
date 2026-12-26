@@ -69,7 +69,17 @@ export function treeProtos(field: InstanceField) {
   const foliage = new THREE.MeshStandardMaterial({ map: leafTexture(), alphaTest: 0.45, side: THREE.DoubleSide, roughness: 0.95 });
   // keep the outward normals on back faces too
   foliage.onBeforeCompile = (shader) => {
-    shader.fragmentShader = shader.fragmentShader.replace("#include <normal_fragment_begin>", "#include <normal_fragment_begin>\n\tnormal = normalize( vNormal );");
+    // a crown the camera has flown into turns see-through (screen-door, no sorting needed)
+    shader.vertexShader = shader.vertexShader
+      .replace("#include <common>", "#include <common>\nvarying float vInside;")
+      .replace(
+        "#include <project_vertex>",
+        "#include <project_vertex>\n#ifdef USE_INSTANCING\nvec3 crown = (modelMatrix * instanceMatrix * vec4(0.0, 3.4, 0.0, 1.0)).xyz;\nvInside = 1.0 - smoothstep(2.6, 3.4, length((cameraPosition - crown) * vec3(1.0, 0.75, 1.0)));\n#else\nvInside = 0.0;\n#endif",
+      );
+    shader.fragmentShader = shader.fragmentShader
+      .replace("#include <common>", "#include <common>\nvarying float vInside;")
+      .replace("#include <clipping_planes_fragment>", "#include <clipping_planes_fragment>\nif (vInside > 0.01 && fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) < vInside * 0.78) discard;")
+      .replace("#include <normal_fragment_begin>", "#include <normal_fragment_begin>\n\tnormal = normalize( vNormal );");
   };
   // broad-leaf: three overlapping tiers
   field.proto("trunk0", trunkGeometry(3.4, [[1.9, 0.3, 0.8, 1.6], [2.3, 2.4, -0.75, 1.5], [2.6, 4.3, 0.65, 1.4], [3.0, 1.4, -0.5, 1.1]]), bark, { cast: true });

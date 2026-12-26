@@ -6,16 +6,25 @@
 import * as THREE from "three";
 import type { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js";
+import { components, planeNormal, splitTriangles } from "./geo";
 
-export type DetailedId = "priora" | "m5" | "cls63";
+export type DetailedId = "priora" | "m5" | "cls63" | "supra" | "porsche911";
 
-type Part = { wheel?: "spin" | "fixed"; tyre?: boolean; steering?: boolean; role?: string };
+type Part = { wheel?: "spin" | "fixed"; tyre?: boolean; steering?: boolean; role?: string; interior?: boolean; mirrorX?: boolean };
 
 interface ModelDef {
   file: string;
   /** true when the source model looks towards +Z */
   flip: boolean;
   bytes: number;
+  /** eye height above the steering wheel centre and its limits */
+  eye: [rise: number, min: number, max: number];
+  /** move the cabin to the right-hand side (JDM) */
+  rhd?: boolean;
+  /** the steering wheel is part of the interior mesh and has to be cut out */
+  findWheel?: boolean;
+  /** driver door outline [z, y] in metres of the 4.5 m long source model */
+  door?: { k: number; outline: [number, number][]; hinge: [number, number] };
   /** `label` = "<parent node> <mesh>", `mat` = material name */
   classify: (label: string, mat: string) => Part;
 }
@@ -25,6 +34,7 @@ export const MODEL_DEFS: Record<DetailedId, ModelDef> = {
     file: "cls63.glb",
     flip: false,
     bytes: 6481136,
+    eye: [0.24, 0.97, 1.04],
     classify: (label, mat) => {
       if (/^Vol_tex/.test(label)) return { steering: true };
       if (mat === "TIRES") return { wheel: "spin", tyre: true };
@@ -38,9 +48,10 @@ export const MODEL_DEFS: Record<DetailedId, ModelDef> = {
     },
   },
   m5: {
-    file: "2018_bmw_m5_f90.glb",
+    file: "m5_f90.glb",
     flip: true,
     bytes: 2751520,
+    eye: [0.24, 0.97, 1.04],
     classify: (label, mat) => {
       if (/STEERING_WHEEL/.test(label)) return { steering: true };
       if (/_mm_tyre$/.test(mat)) return { wheel: "spin", tyre: true };
@@ -58,6 +69,7 @@ export const MODEL_DEFS: Record<DetailedId, ModelDef> = {
     file: "priora.glb",
     flip: true,
     bytes: 6331532,
+    eye: [0.29, 1.02, 1.09],
     classify: (label, mat) => {
       if (/priora_steer/.test(label)) return { steering: true };
       if (/^wheel_/.test(label)) return { wheel: "spin", tyre: mat === "priora_wheel2", role: mat === "priora_wheel5" ? "rim" : undefined };
@@ -66,6 +78,51 @@ export const MODEL_DEFS: Record<DetailedId, ModelDef> = {
       if (/windshield|backlight|doorglass/.test(label) && mat.startsWith("vehicle_vehglass")) return { role: "glass" };
       if (/priora_headlight_[RL]/.test(label) && mat === "material") return { role: "headLens" };
       if (mat === "priora_optik_rear") return { role: "tailLens" };
+      return {};
+    },
+  },
+  supra: {
+    file: "supra.glb",
+    flip: true,
+    bytes: 12623740,
+    eye: [0.26, 0.98, 1.1],
+    rhd: true,
+    findWheel: true,
+    classify: (label, mat) => {
+      if (/TireBlur/.test(mat)) return { wheel: "spin", tyre: true };
+      if (/Rim85A/.test(mat)) return { wheel: "spin", role: "rim" };
+      if (/BrakeDisc/.test(mat)) return { wheel: "spin" };
+      if (/Calliper/.test(mat)) return { wheel: "fixed" };
+      if (/PaintTNR/.test(mat)) return { role: "paint" };
+      if (/WindowInside/.test(mat)) return { role: "glass" };
+      if (/LightA/.test(mat)) return { role: "lamps" };
+      if (/InteriorA/.test(mat)) return { interior: true, mirrorX: true };
+      // one seat / cabin trim piece and the symmetric cabin grilles
+      if (/_0_98\b|Object_143/.test(label) || /Grille[689]A/.test(mat) || /_0_76\b|Object_108/.test(label)) return { mirrorX: true };
+      return {};
+    },
+  },
+  porsche911: {
+    file: "porsche911.glb",
+    flip: true,
+    bytes: 11681652,
+    eye: [0.26, 1.02, 1.14],
+    findWheel: true,
+    door: {
+      k: 98.998,
+      outline: [[-0.715, 0.262], [-0.722, 0.58], [-0.7, 0.755], [-0.6, 0.86], [-0.13, 1.17], [0.17, 1.19], [0.53, 1.155], [0.515, 0.98], [0.57, 0.87], [0.56, 0.68], [0.44, 0.45], [0.24, 0.29], [0, 0.262]],
+      hinge: [-0.86, -0.69],
+    },
+    classify: (_label, mat) => {
+      if (/Wheel1A/.test(mat)) return { wheel: "spin", tyre: true };
+      if (/phong21SG1/.test(mat)) return { wheel: "spin", role: "rim" };
+      if (/phong20SG1/.test(mat)) return { wheel: "spin" };
+      if (/Calliper|Caliper/.test(mat)) return { wheel: "fixed" };
+      if (/phong2SG1/.test(mat)) return { role: "paint" };
+      if (/phong18SG1/.test(mat)) return { role: "glass" };
+      if (/phong12SG1/.test(mat)) return { role: "tailLens" };
+      if (/phong13SG1/.test(mat)) return { role: "lamps" };
+      if (/phong9SG1|phong11SG1/.test(mat)) return { interior: true };
       return {};
     },
   },
@@ -110,36 +167,6 @@ function filterTriangles(g: THREE.BufferGeometry, keep: (z: number) => boolean) 
   return flat;
 }
 
-/** Normal of the plane the points lie in (eigenvector of the smallest variance). */
-function planeNormal(g: THREE.BufferGeometry) {
-  const p = g.attributes.position;
-  const c = new THREE.Vector3();
-  const v = new THREE.Vector3();
-  for (let i = 0; i < p.count; i++) c.add(v.fromBufferAttribute(p, i));
-  c.divideScalar(p.count);
-  const m = [0, 0, 0, 0, 0, 0]; // xx xy xz yy yz zz
-  for (let i = 0; i < p.count; i++) {
-    v.fromBufferAttribute(p, i).sub(c);
-    m[0] += v.x * v.x;
-    m[1] += v.x * v.y;
-    m[2] += v.x * v.z;
-    m[3] += v.y * v.y;
-    m[4] += v.y * v.z;
-    m[5] += v.z * v.z;
-  }
-  // power iteration on (trace·I − C) converges to the smallest eigenvector of C
-  const tr = m[0] + m[3] + m[5];
-  const n = new THREE.Vector3(0, 0.35, 0.94).normalize();
-  for (let i = 0; i < 200; i++) {
-    n.set(
-      (tr - m[0]) * n.x - m[1] * n.y - m[2] * n.z,
-      -m[1] * n.x + (tr - m[3]) * n.y - m[4] * n.z,
-      -m[2] * n.x - m[4] * n.y + (tr - m[5]) * n.z,
-    ).normalize();
-  }
-  return n.z < 0 ? n.negate() : n;
-}
-
 interface Item {
   geo: THREE.BufferGeometry;
   mat: THREE.Material;
@@ -150,7 +177,7 @@ interface Item {
 function addMerged(parent: THREE.Object3D, items: Item[]) {
   const groups = new Map<string, Item[]>();
   for (const it of items) {
-    const key = it.mat.uuid + (it.info.role ?? "");
+    const key = it.mat.uuid + (it.info.role ?? "") + (it.info.tyre ? "t" : "");
     const list = groups.get(key);
     if (list) list.push(it);
     else groups.set(key, [it]);
@@ -161,6 +188,8 @@ function addMerged(parent: THREE.Object3D, items: Item[]) {
     const mesh = new THREE.Mesh(geo, list[0].mat);
     const role = list[0].info.role;
     if (role) mesh.userData.role = role;
+    if (list[0].info.tyre) mesh.userData.tyre = true;
+    if (list[0].info.interior) mesh.userData.interior = true;
     mesh.castShadow = role !== "glass" && !list[0].mat.transparent;
     parent.add(mesh);
   });
@@ -220,16 +249,104 @@ function fixPrioraCabin(materials: THREE.MeshPhysicalMaterial[]) {
   }
 }
 
+/** Run one optional post-processing step: a failure must never cost the whole model. */
+function step(id: string, name: string, fn: () => void) {
+  try {
+    fn();
+  } catch (e) {
+    console.error(`[GLB ${id}] post-processing "${name}" failed: ${e instanceof Error ? e.message : String(e)}`, e);
+  }
+}
+
+/** Cut the steering wheel out of the interior mesh: the largest round part in front of a seat. */
+function extractWheel(body: Item[], steering: Item[]) {
+  const parts = body.filter((it) => it.info.interior).map((it) => ({ it, list: components(it.geo) }));
+  let best: THREE.Box3 | null = null;
+  let most = 0;
+  const size = new THREE.Vector3();
+  const c = new THREE.Vector3();
+  for (const { list } of parts)
+    for (const part of list) {
+      part.box.getSize(size);
+      part.box.getCenter(c);
+      if (size.x < 0.25 || size.x > 0.48 || size.y < 0.15 || size.y > 0.46 || size.z > 0.32) continue;
+      if (Math.abs(c.x) < 0.2 || Math.abs(c.x) > 0.6 || c.y < 0.6 || c.y > 1.15 || c.z > 0.5 || c.z < -0.75) continue;
+      if (part.tris.length > most) {
+        most = part.tris.length;
+        best = part.box;
+      }
+    }
+  if (!best) throw new Error("steering wheel not found in the interior mesh");
+  const zone = best.clone().expandByScalar(0.012);
+  for (const { it, list } of parts) {
+    const tris = new Set<number>();
+    for (const part of list) if (zone.containsBox(part.box)) part.tris.forEach((t) => tris.add(t));
+    if (!tris.size) continue;
+    const cut = splitTriangles(it.geo, (t) => tris.has(t));
+    if (cut.yes) steering.push({ ...it, geo: cut.yes, info: { interior: true, mirrorX: it.info.mirrorX } });
+    const i = body.indexOf(it);
+    if (cut.no) body[i] = { ...it, geo: cut.no };
+    else body.splice(i, 1);
+  }
+}
+
+/** Reflect the cabin across the centre line: left-hand drive becomes right-hand drive. */
+function mirrorAcross(items: Item[]) {
+  const m = new THREE.Matrix4().makeScale(-1, 1, 1);
+  for (const it of items) {
+    if (!it.info.mirrorX) continue;
+    const geo = it.geo.clone().applyMatrix4(m);
+    const idx = Array.from(geo.index!.array);
+    for (let i = 0; i < idx.length; i += 3) [idx[i + 1], idx[i + 2]] = [idx[i + 2], idx[i + 1]];
+    geo.setIndex(idx);
+    it.geo = geo;
+  }
+}
+
+function inPolygon(x: number, y: number, poly: [number, number][]) {
+  let inside = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const [ax, ay] = poly[i];
+    const [bx, by] = poly[j];
+    if (ay > y !== by > y && x < ((bx - ax) * (y - ay)) / (by - ay) + ax) inside = !inside;
+  }
+  return inside;
+}
+
+/** Move the driver door triangles into their own hinged group (closed by default). */
+function cutDoor(body: Item[], def: NonNullable<ModelDef["door"]>, offset: THREE.Vector3, scale: number) {
+  const unit = def.k / scale; // car space -> outline space
+  const hinge = new THREE.Vector3((def.hinge[0] / def.k) * scale + offset.x, 0, (def.hinge[1] / def.k) * scale + offset.z);
+  const door: Item[] = [];
+  const rest: Item[] = [];
+  for (const it of body) {
+    const cut = splitTriangles(it.geo, (_, c) => (c.x - offset.x) * unit < -0.66 && inPolygon((c.z - offset.z) * unit, (c.y - offset.y) * unit, def.outline));
+    if (cut.yes) door.push({ ...it, geo: cut.yes.translate(-hinge.x, 0, -hinge.z) });
+    if (cut.no) rest.push({ ...it, geo: cut.no });
+  }
+  if (!door.length) throw new Error("no triangles inside the door outline");
+  const group = new THREE.Group();
+  group.name = "door_l";
+  group.position.copy(hinge);
+  addMerged(group, door);
+  body.splice(0, body.length, ...rest);
+  return group;
+}
+
 export async function loadDetailed(id: DetailedId, loader: GLTFLoader, onProgress?: (p: number) => void) {
   const def = MODEL_DEFS[id];
-  const gltf = await loader.loadAsync(`${import.meta.env.BASE_URL}models/${def.file}`, (e) => onProgress?.(Math.min(1, e.loaded / (e.total || def.bytes))));
+  const url = `${import.meta.env.BASE_URL}models/${def.file}`;
+  const gltf = await loader.loadAsync(url, (e) => onProgress?.(Math.min(1, e.loaded / (e.total || def.bytes)))).catch((e: unknown) => {
+    console.error(`[GLB ${id}] failed to load ${new URL(url, location.href).href}: ${e instanceof Error ? e.message : String(e)}`, e);
+    throw e;
+  });
   const scene = gltf.scene;
   scene.updateMatrixWorld(true);
   const meshes: THREE.Mesh[] = [];
   scene.traverse((o) => {
     if ((o as THREE.Mesh).isMesh) meshes.push(o as THREE.Mesh);
   });
-  if (id === "priora") fixPrioraCabin(meshes.map((m) => m.material as THREE.MeshPhysicalMaterial));
+  if (id === "priora") step(id, "priora cabin", () => fixPrioraCabin(meshes.map((m) => m.material as THREE.MeshPhysicalMaterial)));
   const infos = meshes.map((m) => def.classify(`${m.parent?.name ?? ""} ${m.name}`, (m.material as THREE.Material).name));
 
   // ---------------- fit: heading, scale and origin from the four tyres ----------------
@@ -244,8 +361,9 @@ export async function loadDetailed(id: DetailedId, loader: GLTFLoader, onProgres
   };
   const scale = 2.66 / Math.abs(axle(false) - axle(true));
   const minY = Math.min(...tyres.map((b) => b.min.y));
+  const offset = new THREE.Vector3(-mid.x * scale, -minY * scale, -((axle(true) + axle(false)) / 2) * scale + 0.17);
   const fit = new THREE.Matrix4()
-    .makeTranslation(-mid.x * scale, -minY * scale, -((axle(true) + axle(false)) / 2) * scale + 0.17)
+    .makeTranslation(offset.x, offset.y, offset.z)
     .multiply(new THREE.Matrix4().makeScale(scale, scale, scale))
     .multiply(rot);
 
@@ -281,8 +399,21 @@ export async function loadDetailed(id: DetailedId, loader: GLTFLoader, onProgres
       const red = mat.clone();
       red.color.set(0x8c0d0d);
       body.push({ geo: filterTriangles(geo, (z) => z >= 0), mat: red, info: { role: "tailLens" } });
+    } else if (info.role === "lamps") {
+      // front and rear lamps in one mesh, already coloured by the texture
+      const front = filterTriangles(geo, (z) => z < 0);
+      const rear = filterTriangles(geo, (z) => z >= 0);
+      if (front.attributes.position.count) body.push({ geo: front, mat, info: { role: "headLens" } });
+      if (rear.attributes.position.count) body.push({ geo: rear, mat: mat.clone(), info: { role: "tailLens" } });
     } else body.push(item);
   });
+
+  if (def.findWheel) step(id, "steering wheel", () => extractWheel(body, steering));
+  if (def.rhd)
+    step(id, "right-hand drive", () => {
+      mirrorAcross(body);
+      mirrorAcross(steering);
+    });
 
   // ---------------- assemble ----------------
   const root = new THREE.Group();
@@ -321,7 +452,7 @@ export async function loadDetailed(id: DetailedId, loader: GLTFLoader, onProgres
   });
 
   let eye: [number, number, number] = [-0.36, 1.13, 0.22];
-  if (steering.length) {
+  const buildWheel = () => {
     const rim = steering.reduce((a, b) => (b.geo.attributes.position.count > a.geo.attributes.position.count ? b : a));
     const box = new THREE.Box3();
     for (const it of steering) {
@@ -340,8 +471,12 @@ export async function loadDetailed(id: DetailedId, loader: GLTFLoader, onProgres
     addMerged(wheel, steering);
     wheel.userData.radius = (box.max.x - box.min.x) / 2;
     chassis.add(wheel);
-    eye = [centre.x, THREE.MathUtils.clamp(centre.y + 0.33, 1.04, 1.11), centre.z + 0.5];
-  }
+    eye = [centre.x, THREE.MathUtils.clamp(centre.y + def.eye[0], def.eye[1], def.eye[2]), centre.z + 0.5];
+  };
+  if (steering.length) step(id, "steering wheel rig", buildWheel);
+  if (def.rhd && !steering.length) eye = [0.36, 1.06, 0.3];
+  const door = def.door;
+  if (door) step(id, "driver door", () => chassis.add(cutDoor(body, door, offset, scale)));
   addMerged(chassis, body);
 
   root.userData.detailed = true;

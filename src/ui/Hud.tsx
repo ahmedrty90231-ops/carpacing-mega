@@ -93,6 +93,41 @@ function Parktronic({ sensors, height }: { sensors: number[]; height: number }) 
   );
 }
 
+function VoicePanel({ hud, engine }: { hud: HudData; engine: Engine }) {
+  const { mode, muted, talking } = hud.voice;
+  const modes = [
+    ["off", "Выкл"],
+    ["ptt", "Рация"],
+    ["open", "Всегда"],
+  ] as const;
+  return (
+    <div className="glass pointer-events-auto flex w-max items-center gap-1 rounded-xl p-1">
+      <span className="px-1 text-xs" title="Голосовой чат">{talking ? "🔴" : "🎙"}</span>
+      {modes.map(([id, label]) => (
+        <button key={id} className={`btn h-7 px-2 text-[11px] ${mode === id ? "btn-on" : ""}`} onClick={() => engine.setVoiceMode(id)}>
+          {label}
+        </button>
+      ))}
+      {mode === "ptt" && (
+        <button
+          className={`btn h-7 touch-none px-3 text-[11px] select-none ${talking ? "btn-on" : ""}`}
+          onPointerDown={(e) => {
+            e.currentTarget.setPointerCapture(e.pointerId);
+            engine.talk(true);
+          }}
+          onPointerUp={() => engine.talk(false)}
+          onPointerCancel={() => engine.talk(false)}
+        >
+          Говорить (V)
+        </button>
+      )}
+      <button className={`btn h-7 px-2 text-[11px] ${muted ? "btn-on" : ""}`} title="Не слышать других" onClick={() => engine.toggleMute()}>
+        {muted ? "🔇 Mute" : "🔊 Mute"}
+      </button>
+    </div>
+  );
+}
+
 function Chat({ hud, engine }: { hud: HudData; engine: Engine }) {
   const [open, setOpen] = useState(false);
   const [text, setText] = useState("");
@@ -196,7 +231,7 @@ export default function Hud({ hud, engine, settings, onMenu }: { hud: HudData; e
         <div className="absolute top-1 right-1.5 flex flex-wrap items-start justify-between gap-1" style={{ left: mapSize + 14 }}>
           <div className="glass flex gap-1 rounded-xl p-1">
             <TopButton title="Меню (Esc)" onClick={onMenu}>☰</TopButton>
-            <TopButton title="Камера (V)" onClick={() => engine.cycleCamera()}>
+            <TopButton title="Камера (B)" onClick={() => engine.cycleCamera()}>
               📷 <span className="hidden sm:inline">{CAMERAS[hud.camera]}</span>
             </TopButton>
             <TopButton title="Трансмиссия (M)" onClick={() => setSettings({ transmission: manual ? "auto" : "manual" })}>
@@ -218,6 +253,12 @@ export default function Hud({ hud, engine, settings, onMenu }: { hud: HudData; e
               </TopButton>
             )}
             <TopButton title="Вернуть машину (Backspace)" onClick={() => engine.resetCar()}>↺</TopButton>
+            <TopButton title="Переставить машину на ближайшую дорогу" onClick={() => engine.toRoad()}>На дорогу</TopButton>
+            {hud.door !== null && (
+              <TopButton title="Дверь водителя (O)" on={hud.door} onClick={() => engine.toggleDoor()}>
+                🚪 {hud.door ? "Закрыть" : "Открыть"}
+              </TopButton>
+            )}
           </div>
           <div className="glass flex gap-1 rounded-xl p-1">
             <TopButton title="Запуск двигателя (I)" on={!hud.engineOn} onClick={() => engine.toggleEngine()}>
@@ -249,6 +290,12 @@ export default function Hud({ hud, engine, settings, onMenu }: { hud: HudData; e
         {/* left column: chat and mission */}
         <div className="absolute left-2 flex flex-col gap-1.5" style={{ top: mapSize + 10 }}>
           {hud.room.role && <Chat hud={hud} engine={engine} />}
+          {hud.room.role && <VoicePanel hud={hud} engine={engine} />}
+          {hud.room.role && (
+            <div className="glass w-max rounded-lg px-2 py-0.5 text-[10px]">
+              Брокер: {hud.room.broker} · {hud.room.transport === "p2p" ? "WebRTC" : hud.room.transport === "relay" ? "MQTT" : "ждём игроков"}
+            </div>
+          )}
           {hud.room.status === "reconnecting" && (
             <div className="glass rounded-lg px-2 py-1 text-xs font-semibold" style={{ color: "var(--accent)" }}>⟳ Переподключение…</div>
           )}
@@ -297,6 +344,19 @@ export default function Hud({ hud, engine, settings, onMenu }: { hud: HudData; e
           </div>
         )}
 
+        {/* cockpit: speed and gear projected above the bonnet */}
+        {hud.camera === 1 && (
+          <div
+            data-hud="projection"
+            className="absolute top-[47%] left-1/2 flex -translate-x-1/2 items-baseline gap-2 tabular-nums"
+            style={{ color: "#8fffd0", opacity: 0.78, textShadow: "0 0 8px rgba(0,0,0,0.85), 0 0 14px rgba(60,255,180,0.5)" }}
+          >
+            <span className="text-3xl font-bold">{Math.round(hud.speed)}</span>
+            <span className="text-[10px]">км/ч</span>
+            <span className="text-2xl font-bold">{hud.gear}</span>
+          </div>
+        )}
+
         {/* bottom centre: parktronic and instruments */}
         <div data-hud="cluster" className="absolute flex w-max -translate-x-1/2 flex-col items-center gap-1" style={{ bottom: layout.bottom, left: `calc(50% + ${layout.offset}px)` }}>
           <Parktronic sensors={hud.sensors} height={layout.parkHeight} />
@@ -306,7 +366,7 @@ export default function Hud({ hud, engine, settings, onMenu }: { hud: HudData; e
           </div>
           {!touch && (
             <div className="hidden text-center text-[10px] whitespace-nowrap text-white drop-shadow md:block">
-              WASD/стрелки — руль и педали · Пробел — ручник · Shift — сцепление · Q/E — передачи · V — камера · G — дрифт · H — гудок
+              WASD/стрелки — руль и педали · Пробел — ручник · Shift — сцепление · Q/E — передачи · B — камера · V — рация · G — дрифт · H — гудок
             </div>
           )}
         </div>

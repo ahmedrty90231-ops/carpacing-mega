@@ -106,6 +106,9 @@ interface Arm {
   /** how far the hand has travelled from its home grip, radians */
   offset: number;
   regrip: { from: number; to: number; t: number } | null;
+  /** grip point parented to the steering wheel itself, so the glove cannot leave the rim */
+  target: THREE.Object3D | null;
+  home: THREE.Vector3;
 }
 
 export class Driver {
@@ -125,6 +128,9 @@ export class Driver {
     private axis: THREE.Vector3,
     private radius: number,
     eye: THREE.Vector3,
+    wheel: THREE.Object3D | null = null,
+    /** direction of the wheel's local Y rotation that is clockwise for the driver */
+    private sign = 1,
   ) {
     this.group.name = "driver";
     this.up = Y.clone().addScaledVector(axis, -axis.y).normalize();
@@ -208,7 +214,19 @@ export class Driver {
         hand,
         offset: 0,
         regrip: null,
+        target: null,
+        home: new THREE.Vector3(),
       });
+      if (wheel) {
+        const arm = this.arms[this.arms.length - 1];
+        const target = new THREE.Object3D();
+        target.name = side < 0 ? "grip_9" : "grip_3";
+        wheel.updateWorldMatrix(true, false);
+        arm.home.copy(wheel.worldToLocal(this.rim((side * Math.PI) / 2)));
+        target.position.copy(arm.home);
+        wheel.add(target);
+        arm.target = target;
+      }
     }
     this.arms.forEach((a) => this.pose(a, 0, 0));
   }
@@ -242,7 +260,14 @@ export class Driver {
 
   private pose(a: Arm, angle: number, lift: number) {
     const home = (a.side * Math.PI) / 2;
-    const theta = home + angle;
+    let theta = home + angle;
+    if (a.target) {
+      // place the grip on the (already turned) wheel and read its true position back
+      a.target.position.copy(a.home).applyAxisAngle(Y, this.sign * (angle - this.lastRot));
+      this.group.updateWorldMatrix(true, false);
+      const world = this.group.worldToLocal(a.target.getWorldPosition(new THREE.Vector3())).sub(this.centre);
+      theta = Math.atan2(world.dot(this.right), world.dot(this.up));
+    }
     const grip = this.rim(theta).addScaledVector(this.axis, lift);
     const radial = this.rim(theta).sub(this.centre).normalize();
     const x = radial.clone().cross(this.axis).normalize();

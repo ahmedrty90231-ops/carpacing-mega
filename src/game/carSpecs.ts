@@ -94,4 +94,18 @@ export const CAR_SPECS: Record<CarId, CarSpec> = {
     frontGrip: 0, frontDrift: 0, stiffness: 1.1, muF: 1.28, muR: 1.42, muRDrift: 1.02, driftShape: 1.42, drag: 0.42, brake: 10.5, dialMax: 9,
     sound: { ...ferrariSound, cutoff: 380, cutoffRpm: 0.34 },
   },
+  supra: {
+    name: "Toyota Supra Mk4", note: "2JZ-GTE · 3.0 Twin Turbo · JDM", power: 330, drive: "RWD", driftScore: 10,
+    mass: 1510, inertia: 2550, torque: 440, turbo: true, redline: 7600, idle: 750,
+    auto: [3.55, 2.06, 1.4, 1.0, 0.74], manual: [3.83, 2.36, 1.69, 1.31, 1.0, 0.79], reverse: 3.4, final: 3.27,
+    frontGrip: 0, frontDrift: 0, stiffness: 1.15, muF: 1.27, muR: 1.45, muRDrift: 0.94, driftShape: 1.34, drag: 0.45, brake: 10.4, dialMax: 9,
+    sound: { cylinders: 6, voices: [0.1, 0.34, 0.6, 0.26], rolloff: 1.35, cutoff: 360, cutoffRpm: 0.34, cutoffThrottle: 1700, resonance: 3.2, intake: 0.8, exhaust: 0.7, lope: 0.06, sub: 0.4, formant: [820, 9], scream: 0.07, whistle: 1.8, pops: 1 },
+  },
+  porsche911: {
+    name: "Porsche 911 GT3 RS", note: "Flat-6 4.0 · 520 л.с.", power: 520, drive: "RWD", driftScore: 7,
+    mass: 1430, inertia: 2250, torque: 470, turbo: false, redline: 9000, idle: 900,
+    auto: [3.75, 2.38, 1.72, 1.34, 1.11, 0.96, 0.84], manual: [3.75, 2.38, 1.72, 1.34, 1.08, 0.88], reverse: 3.4, final: 3.97,
+    frontGrip: 0, frontDrift: 0, stiffness: 1.45, muF: 1.34, muR: 1.55, muRDrift: 1.02, driftShape: 1.4, drag: 0.46, brake: 11.6, dialMax: 10,
+    sound: { cylinders: 6, voices: [0.04, 0.5, 0.5, 0.36], rolloff: 1.15, cutoff: 520, cutoffRpm: 0.46, cutoffThrottle: 2300, resonance: 3.6, intake: 1, exhaust: 0.55, lope: 0.24, sub: 0.35, formant: [1500, 10], scream: 0.14, whistle: 0, pops: 0.7 },
+  },
 };

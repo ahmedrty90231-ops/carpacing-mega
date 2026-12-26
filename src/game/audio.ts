@@ -37,6 +37,8 @@ export class CarAudio {
   private popCooldown = 0;
   private profile: SoundProfile = CAR_SPECS.ferrari.sound;
   volume = 0.7;
+  /** fired together with the overrun pops, for the flames */
+  onPops: () => void = () => {};
 
   resume() {
     if (!this.ctx) this.init();
@@ -244,7 +246,10 @@ export class CarAudio {
     if (on && lifted && t > this.popCooldown && this.level > 0.6) {
       this.popCooldown = t + 1.1;
       if (p.whistle * this.boost > 0.2) this.blowOff(p.whistle * this.boost);
-      if (rpm > this.redline * 0.55 && p.pops > 0) this.pops(p.pops);
+      if (rpm > this.redline * 0.5 && p.pops > 0) {
+        this.pops(p.pops);
+        this.onPops();
+      }
     }
     this.lastThrottle = throttle;
     this.squealGain.gain.setTargetAtTime(squeal * 0.32, t, 0.05);

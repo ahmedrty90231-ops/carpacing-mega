@@ -4,6 +4,7 @@
  * Convention: forward = (-sin h, -cos h), right = (cos h, -sin h), yawRate > 0 = turning left,
  * steering > 0 = turning right.
  */
+import { STAGE_TORQUE, type Tune } from "./tuning";
 import { CAR_SPECS, type CarSpec } from "./carSpecs";
 import type { Settings } from "./settings";
 
@@ -387,4 +388,24 @@ export class Vehicle {
   bump(v: number) {
     this.vHeave += v;
   }
+}
+
+/** The stock car data with the garage engine stage applied. */
+export function tunedSpec(spec: CarSpec, tune: Tune): CarSpec {
+  const stage = Math.max(0, Math.min(3, Math.round(tune.stage)));
+  const loud = tune.tips > 0 || stage > 0;
+  return {
+    ...spec,
+    torque: spec.torque * STAGE_TORQUE[stage],
+    power: Math.round(spec.power * STAGE_TORQUE[stage]),
+    redline: spec.redline + stage * 200,
+    muF: spec.muF * (1 + stage * 0.02),
+    muR: spec.muR * (1 + stage * 0.02),
+    brake: spec.brake * (1 + stage * 0.04),
+    // an angle kit lets the rear go and hold bigger slides
+    muRDrift: spec.muRDrift * (tune.angleKit ? 0.95 : 1),
+    sound: loud
+      ? { ...spec.sound, exhaust: spec.sound.exhaust * (1 + stage * 0.12 + (tune.tips ? 0.2 : 0)), pops: Math.min(1.2, spec.sound.pops + stage * 0.15 + (tune.tips ? 0.25 : 0)), whistle: spec.turbo ? spec.sound.whistle * (1 + stage * 0.15) : spec.sound.whistle }
+      : spec.sound,
+  };
 }

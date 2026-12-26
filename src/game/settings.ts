@@ -1,9 +1,10 @@
 import { useSyncExternalStore } from "react";
+import { cleanTune, type Tune } from "./tuning";
 
 export type Quality = "phone" | "high" | "ultra";
 export type TimeOfDay = "day" | "evening" | "night";
-export type CarId = "ferrari" | "concept" | "priora" | "m5" | "cls63";
-export const CAR_IDS: CarId[] = ["ferrari", "priora", "m5", "cls63", "concept"];
+export type CarId = "ferrari" | "concept" | "priora" | "m5" | "cls63" | "supra" | "porsche911";
+export const CAR_IDS: CarId[] = ["ferrari", "priora", "m5", "cls63", "supra", "porsche911", "concept"];
 export const isCarId = (v: unknown): v is CarId => CAR_IDS.includes(v as CarId);
 export type RoofType = "coupe" | "cabrio";
 export type Transmission = "auto" | "manual";
@@ -15,9 +16,11 @@ export type ControlScheme = "wheel" | "arrows";
 export const DEFAULT_PAINT: Record<CarId, string> = {
   ferrari: "#b30f17", // Rosso Corsa
   m5: "#12589f", // Marina Bay Blue
-  priora: "#dfe2e5", // white-silver
+  priora: "#d6dade", // factory light silver
   cls63: "#3b3f45", // graphite
   concept: "#c3ccd4", // light metallic
+  supra: "#e9e9e4", // super white
+  porsche911: "#f2c500", // racing yellow
 };
 
 export interface Settings {
@@ -36,15 +39,16 @@ export interface Settings {
   paint: string;
   /** body colour remembered per car */
   paints: Partial<Record<CarId, string>>;
-  /** "" keeps the factory wheels of the model */
-  rim: string;
-  tint: number; // 0..0.9
   maxSteer: number; // degrees
   stiffness: number; // 0.5..2
   rideHeight: number; // metres offset
   camber: number; // degrees
   roof: RoofType; // Ferrari only
-  antichrome: boolean;
+  /** body kit, interior, wheels and engine of every car */
+  tunes: Partial<Record<CarId, Tune>>;
+  voice: "off" | "ptt" | "open";
+  /** one-time repair of saves with a black Priora has run */
+  prioraSilver: boolean;
   /** ride height and camber remembered per car */
   setups: Partial<Record<CarId, { rideHeight: number; camber: number }>>;
 }
@@ -65,14 +69,14 @@ const DEFAULTS: Settings = {
   car: "ferrari",
   paint: DEFAULT_PAINT.ferrari,
   paints: {},
-  rim: "",
-  tint: 0.35,
   maxSteer: 40,
   stiffness: 1,
   rideHeight: 0,
   camber: 1,
   roof: "coupe",
-  antichrome: false,
+  tunes: {},
+  voice: "off",
+  prioraSilver: false,
   setups: {},
 };
 
@@ -84,6 +88,13 @@ function load(): Settings {
     if (raw) {
       const stored = JSON.parse(raw);
       const saved: Settings = { ...DEFAULTS, ...stored };
+      saved.voice = "off"; // the microphone is only opened on request
+      if (!stored.prioraSilver) {
+        const c = saved.paints?.priora;
+        if (c && parseInt(c.slice(1), 16) >> 16 < 0x40) delete saved.paints.priora;
+        if (saved.car === "priora") saved.paint = saved.paints?.priora ?? DEFAULT_PAINT.priora;
+        saved.prioraSilver = true;
+      }
       if (!isCarId(saved.car)) saved.car = DEFAULTS.car;
       if (saved.controls !== "arrows") saved.controls = "wheel";
       if (!MAP_IDS.includes(saved.map)) saved.map = "mall";
@@ -92,7 +103,6 @@ function load(): Settings {
         const custom = stored.paint && stored.paint !== "#a3121a";
         saved.paint = custom ? stored.paint : DEFAULT_PAINT[saved.car];
         saved.paints = custom ? { [saved.car]: stored.paint } : {};
-        if (saved.rim === "#c7cbd1") saved.rim = "";
       }
       return saved;
     }
@@ -117,6 +127,12 @@ export function setSettings(patch: Partial<Settings>) {
     /* ignore */
   }
   listeners.forEach((l) => l());
+}
+
+export const tuneOf = (s: Settings, car: CarId = s.car): Tune => cleanTune(s.tunes?.[car]);
+
+export function setTune(patch: Partial<Tune>) {
+  setSettings({ tunes: { ...current.tunes, [current.car]: { ...tuneOf(current), ...patch } } });
 }
 
 /** Switch cars, keeping each car's own stance (clearance and camber). */

@@ -234,7 +234,7 @@ function SettingsPanel({ hud, settings }: Props) {
               <Slider label="Громкость" value={settings.volume} min={0} max={1} step={0.05} onChange={(volume) => setSettings({ volume })} fmt={(v) => `${Math.round(v * 100)}%`} />
               <Label>Клавиатура</Label>
               <div className="text-xs leading-5" style={{ color: "var(--muted)" }}>
-                W/S — газ/тормоз · A/D — руль · Пробел — ручник · Shift — сцепление · Q/E — передача вниз/вверх · 1–5, R, N — передачи МКПП · P/R/N/F — АКПП · I — двигатель · L — фары · Z/C/X — поворотники · H — гудок · V — камера · M — коробка · G — дрифт · K — скрыть кнопки · T — чат · мышь и колесо — обзор · FPS: {hud.fps}
+                W/S — газ/тормоз · A/D — руль · Пробел — ручник · Shift — сцепление · Q/E — передача вниз/вверх · 1–5, R, N — передачи МКПП · P/R/N/F — АКПП · I — двигатель · L — фары · Z/C/X — поворотники · H — гудок · B — камера · V — рация · O — дверь Porsche · M — коробка · G — дрифт · K — скрыть кнопки · T — чат · мышь и колесо — обзор · FPS: {hud.fps}
               </div>
               <div className="mt-3 text-[10px]" style={{ color: "var(--muted)" }}>
                 Модели: Ferrari 458 (vicent091036, пример three.js), CarConcept и CesiumMilkTruck (Khronos glTF-Sample-Assets). HDR: репозиторий three.js.
