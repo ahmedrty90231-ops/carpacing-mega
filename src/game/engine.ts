@@ -15,7 +15,6 @@ import { FLAG, Net, type PlayerInfo, type Snapshot } from "./net";
 import { AXLE_F, AXLE_R, tunedSpec, Vehicle, WHEELBASE, type Selector } from "./physics";
 import { getSettings, isCarId, setSettings, subscribeSettings, CAR_IDS, tuneOf, type MapId, type Settings } from "./settings";
 import { ROADS } from "./city";
-import { ANGLE_KIT_DEG } from "./tuning";
 import { Voice, type VoiceMode } from "./voice";
 import { ceilingAt, heightAt, SPAWNS, textSprite, World } from "./world";
 
@@ -188,6 +187,7 @@ export class Engine {
   private shotHeading = 0;
   private shotInterior = false;
   private garageFocus: GarageFocus = "body";
+  private failedCar: string | null = null;
   /** short camera move from a remembered pose (car space) to the live camera */
   private camBlend: { t: number; dur: number; pos: THREE.Vector3; quat: THREE.Quaternion; fov: number } | null = null;
   private fadeEl = document.createElement("div");
@@ -275,6 +275,13 @@ export class Engine {
     this.net = new Net({
       onJoin: (p) => this.addRemote(p),
       onLook: (p) => {
+        // same car: repaint and retune it in place, without flicker while a slider is dragged
+        const r = this.remotes.get(p.id);
+        if (r?.visual && r.info.car === p.car && r.info.name === p.name) {
+          r.info = p;
+          r.visual.setLook(remoteLook(p));
+          return;
+        }
         this.removeRemote(p.id);
         this.addRemote(p, true);
       },
@@ -401,7 +408,7 @@ export class Engine {
     this.blendCamera(0.9);
     if (part === "interior" || this.garageFocus === "interior") this.fade = 0.9;
     this.garageFocus = part;
-    const preset = { body: [2.45, 0.2, 6.2], wheels: [-Math.PI / 2 + 0.25, 0.08, 2.7], lights: [Math.PI - 0.55, 0.1, 3.4], interior: [0, 0.26, 6], engine: [0.55, 0.16, 4.8] }[part];
+    const preset = { body: [2.45, 0.2, 6.2], wheels: [-Math.PI / 2 + 0.25, 0.08, 2.9], lights: [Math.PI - 0.55, 0.12, 4.2], interior: [0, 0.26, 6], engine: [0.55, 0.16, 5.4] }[part];
     [this.userYaw, this.userPitch, this.camDist] = preset;
     this.camYaw = this.v.h;
     this.lastDrag = this.time;
@@ -561,7 +568,7 @@ export class Engine {
 
   toggleDoor() {
     if (!this.car?.hasDoor) return;
-    if (!this.doorOpen && this.v.speed > 1) return this.notify("Сначала остановитесь");
+    if (!this.doorOpen && this.mode !== "garage" && this.v.speed > 1) return this.notify("Сначала остановитесь");
     this.doorOpen = !this.doorOpen;
     this.audio.beep(this.doorOpen ? 320 : 180, 0.08, 0.14);
   }
@@ -709,7 +716,7 @@ export class Engine {
       v.root.visible = false;
       v.root.rotation.order = "YXZ";
       this.scene.add(v.root);
-    });
+    }).catch((e) => console.error(`[GLB] remote car ${info.car}`, e));
     if (!silent) this.notify(`${info.name} в комнате`);
   }
 
@@ -849,6 +856,8 @@ export class Engine {
     };
     on<KeyboardEvent>(window, "keydown", (e) => {
       const el = e.target as HTMLElement;
+      // the door also opens in the garage
+      if (e.code === "KeyO" && !e.repeat && this.mode === "garage" && el.tagName !== "INPUT") return this.toggleDoor();
       if (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || this.mode !== "drive" || this.paused) return;
       if (e.code.startsWith("Arrow") || e.code === "Space" || e.code === "Backspace") e.preventDefault();
       keys.add(e.code);
@@ -980,7 +989,7 @@ export class Engine {
       this.car?.setLook(lookOf(s));
       const a = tuneOf(prev);
       const b = tuneOf(s);
-      if (a.stage !== b.stage || a.tips !== b.tips || a.angleKit !== b.angleKit) this.applySpec();
+      if (a.stage !== b.stage || a.tips !== b.tips || a.angle !== b.angle || a.tyre !== b.tyre || a.brakeBias !== b.brakeBias) this.applySpec();
     }
     if (s.car !== prev.car || looks || s.nickname !== prev.nickname) {
       if (this.net.role) this.net.sendLook(this.me());
@@ -1010,10 +1019,25 @@ export class Engine {
   private async loadCar() {
     const token = ++this.carToken;
     this.loading = 0.02;
-    const car = await createCar(this.settings.car, lookOf(this.settings), (p) => {
-      if (token === this.carToken) this.loading = Math.min(0.98, p);
-    });
+    // the previous car leaves the podium at once, not when the new file has arrived
+    if (this.car) this.car.root.visible = false;
+    const id = this.settings.car;
+    let car: CarVisual;
+    try {
+      car = await createCar(id, lookOf(this.settings), (p) => {
+        if (token === this.carToken) this.loading = Math.min(0.98, p);
+      });
+    } catch (e) {
+      console.error(`[GLB ${id}] ${e instanceof Error ? e.message : String(e)}`, e);
+      if (token === this.carToken && !this.disposed) {
+        this.loading = 1;
+        this.notify("Не удалось загрузить модель — выберите машину ещё раз");
+        this.failedCar = id;
+      }
+      return;
+    }
     if (token !== this.carToken || this.disposed) return car.dispose();
+    this.failedCar = null;
     this.car?.dispose();
     this.car = car;
     this.doorOpen = false;
@@ -1021,7 +1045,19 @@ export class Engine {
     car.root.rotation.order = "YXZ";
     this.scene.add(car.root);
     this.loading = 1;
-    if (car.id === "fallback") this.notify("3D-модель недоступна — используется упрощённая");
+  }
+
+  /** Clicking the card of a car whose file failed tries again. */
+  retryCar() {
+    if (this.failedCar === this.settings.car) void this.loadCar();
+  }
+
+  /** Blip for the garage: exhaust pop and flames. */
+  revTest() {
+    this.audio.resume();
+    this.audio.shiftPop(1);
+    this.car?.backfire();
+    window.setTimeout(() => this.car?.backfire(), 220);
   }
 
   private applyQuality() {
@@ -1188,8 +1224,8 @@ export class Engine {
   private simulate(dt: number) {
     const v = this.v;
     const c = this.readControls(dt);
-    const angle = tuneOf(this.settings).angleKit;
-    v.step(dt, c, angle ? { ...this.settings, maxSteer: this.settings.maxSteer + ANGLE_KIT_DEG } : this.settings);
+    const angle = tuneOf(this.settings).angle;
+    v.step(dt, c, angle ? { ...this.settings, maxSteer: this.settings.maxSteer + angle } : this.settings);
     if (v.stalledEvent) {
       v.stalledEvent = false;
       this.notify("Двигатель заглох — выжмите сцепление и запустите (I)");
@@ -1393,7 +1429,7 @@ export class Engine {
       camber: this.settings.camber,
       dt: this.frameDt,
     });
-    if (this.doorOpen && v.speed > 3) this.doorOpen = false;
+    if (this.doorOpen && v.speed > 3 && this.mode !== "garage") this.doorOpen = false;
     car.setDoor(this.doorOpen);
     car.setLamps(this.lampState(), this.settings.time !== "day");
     car.setCockpit((this.mode === "drive" && this.camMode === 1) || (this.mode !== "drive" && this.shotInterior));
@@ -1770,7 +1806,9 @@ export class Engine {
     ];
     const low = this.settings.quality === "phone";
     // the rear-view picture goes onto the car's own mirror, not onto a floating window
-    const inCar = !!this.car?.setMirror(cockpit ? this.views[0].rt.texture : null);
+    // the garage interior view has a working mirror too
+    const garageMirror = this.mode === "garage" && this.shotInterior;
+    const inCar = !!this.car?.setMirror(cockpit || garageMirror ? this.views[0].rt.texture : null);
     this.sideRings.forEach((ring, i) => {
       ring.visible = active[i + 1];
       const [x, y, w, h] = rects[i + 1];
@@ -1781,7 +1819,7 @@ export class Engine {
       view.quad.visible = active[i] && !(i === 0 && inCar);
       // side mirrors have their own rounded rim
       view.frame.visible = view.quad.visible && i !== 1 && i !== 2;
-      if (!active[i]) return;
+      if (!active[i] && !(i === 0 && garageMirror && inCar)) return;
       const [x, y, w, h] = rects[i];
       view.quad.position.set(x, y, 0);
       view.quad.scale.set(w, h, 1);

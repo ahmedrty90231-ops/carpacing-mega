@@ -2,12 +2,10 @@ import { useEffect, useState } from "react";
 import type { Engine, Hud } from "../game/engine";
 import { PLACES } from "../game/city";
 import { MISSIONS } from "../game/missions";
-import { CAR_LIST } from "../game/cars";
-import { CAR_SPECS } from "../game/carSpecs";
 import { probeBroker } from "../game/net";
-import { DEFAULT_PAINT, selectCar, setSettings, type CarId, type Settings, type TimeOfDay } from "../game/settings";
+import { setSettings, type Settings, type TimeOfDay } from "../game/settings";
 import { Label, Segmented, Slider } from "./controls";
-import Garage from "./Garage";
+import Garage, { CarStrip } from "./Garage";
 import { toggleFullscreen } from "./Hud";
 
 export type Tab = "play" | "multi" | "missions" | "garage" | "settings";
@@ -245,46 +243,6 @@ function SettingsPanel({ hud, settings }: Props) {
   );
 }
 
-function Meter({ label, value, text }: { label: string; value: number; text: string }) {
-  return (
-    <div className="grid grid-cols-[2.6rem_1fr_2.9rem] items-center gap-1 text-[9px] leading-3 short:leading-[11px]">
-      <span style={{ color: "var(--muted)" }}>{label}</span>
-      <span className="h-1 overflow-hidden rounded-full" style={{ background: "var(--line)" }}>
-        <span className="block h-full rounded-full" style={{ width: `${Math.round(value * 100)}%`, background: "var(--accent)" }} />
-      </span>
-      <span className="text-right tabular-nums">{text}</span>
-    </div>
-  );
-}
-
-function CarCard({ id, settings }: { id: CarId; settings: Settings }) {
-  const spec = CAR_SPECS[id];
-  const on = settings.car === id;
-  const colour = on ? settings.paint : (settings.paints[id] ?? DEFAULT_PAINT[id]);
-  return (
-    <button
-      data-car={id}
-      className="glass w-44 shrink-0 cursor-pointer snap-start rounded-xl p-2 text-left transition-transform short:w-36 short:p-1.5"
-      style={on ? { borderColor: "var(--accent)", boxShadow: "inset 0 0 0 1px var(--accent)", background: "var(--glass-strong)" } : undefined}
-      onClick={(e) => {
-        selectCar(id);
-        e.currentTarget.scrollIntoView({ behavior: "smooth", inline: "nearest", block: "nearest" });
-      }}
-    >
-      <div className="flex items-center gap-1.5">
-        <span className="h-3 w-3 shrink-0 rounded-full border" style={{ background: colour, borderColor: "var(--line)" }} />
-        <span className="min-w-0 flex-1 truncate text-xs font-bold short:text-[11px]">{spec.name}</span>
-        <span className="rounded border px-1 text-[9px] font-bold" style={{ borderColor: "var(--line)" }}>{spec.drive}</span>
-      </div>
-      <div className="mt-1.5 short:mt-1">
-        <Meter label="Мощн." value={spec.power / 620} text={`${spec.power} лс`} />
-        <Meter label="Масса" value={spec.mass / 2000} text={`${spec.mass} кг`} />
-        <Meter label="Дрифт" value={spec.driftScore / 10} text={`${spec.driftScore}/10`} />
-      </div>
-    </button>
-  );
-}
-
 function Mini<T extends string>({ value, options, onChange, disabled }: { value: T; options: [T, string][]; onChange: (v: T) => void; disabled?: boolean }) {
   return (
     <div className="glass grid auto-cols-fr grid-flow-col gap-0.5 rounded-xl p-0.5">
@@ -376,19 +334,15 @@ export default function Menu(props: Props) {
       </div>
 
       <footer className="flex shrink-0 items-end gap-2 portrait:flex-col portrait:items-stretch">
-        <div className={`no-bar pan-x pointer-events-auto flex min-w-0 flex-1 snap-x gap-2 overflow-x-auto ${panel ? "short:invisible" : ""}`}>
-          {CAR_LIST.map((c) => (
-            <CarCard key={c.id} id={c.id} settings={settings} />
-          ))}
-        </div>
-        <div className="pointer-events-auto flex w-60 shrink-0 flex-col gap-1 short:w-52 portrait:w-full">
+        <CarStrip engine={engine} settings={settings} hidden={panel} />
+        <div className={`pointer-events-auto flex shrink-0 flex-col gap-1 portrait:w-full ${tab === "garage" ? "w-36 short:w-28" : "w-60 short:w-52"}`}>
           {/* the garage panel needs the room on a landscape phone */}
-          <div className={`flex flex-col gap-1 ${tab === "garage" ? "short:hidden" : ""}`}>
+          <div className={`flex flex-col gap-1 ${tab === "garage" ? "hidden" : ""}`}>
           <Mini value={settings.time} options={TIMES} disabled={hud.room.role === "client"} onChange={(time) => setSettings({ time })} />
           <Mini value={settings.transmission} options={[["auto", "АКПП"], ["manual", "МКПП"]]} onChange={(transmission) => setSettings({ transmission })} />
           <Mini value={settings.controls} options={[["wheel", "Руль 900°"], ["arrows", "Стрелочки"]]} onChange={(controls) => setSettings({ controls, touch: true })} />
           </div>
-          <button data-drive className="btn btn-on h-14 w-full rounded-xl text-xl font-bold tracking-wide shadow-xl short:h-11 short:text-lg" onClick={drive}>
+          <button data-drive className={`btn btn-on h-14 w-full rounded-xl text-xl font-bold tracking-wide shadow-xl short:h-11 short:text-lg whitespace-nowrap ${tab === "garage" ? "!text-base" : ""}`} onClick={drive}>
             {tab === "missions" && running ? "Продолжить ▶" : "Выехать ▶"}
           </button>
         </div>

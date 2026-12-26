@@ -51,6 +51,8 @@ export interface CarSpec {
   muRDrift: number;
   driftShape: number;
   drag: number;
+  /** front share of the braking, set in the garage */
+  bias?: number;
   brake: number; // m/s² at full pedal
   dialMax: number; // tachometer, x1000
   sound: SoundProfile;

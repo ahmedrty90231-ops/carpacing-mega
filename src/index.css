@@ -151,3 +151,9 @@ input[type="range"] {
     display: flex;
   }
 }
+
+/* car list in the garage: a thin scrollbar shows that there is more to the right */
+.car-strip {
+  scrollbar-width: thin;
+  scrollbar-color: var(--accent) transparent;
+}

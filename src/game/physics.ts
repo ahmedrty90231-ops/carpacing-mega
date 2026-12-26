@@ -293,7 +293,7 @@ export class Vehicle {
     const vLongF = vf * Math.cos(delta) + sLat * Math.sin(delta);
     const vLatF = -vf * Math.sin(delta) + sLat * Math.cos(delta);
     const aF = Math.atan2(vLatF, Math.max(Math.abs(vLongF), 3));
-    const fyF = -muF * nF * Math.sin(1.3 * Math.atan(10 * aF)) * (1 - c.brake * 0.18) * Math.sqrt(1 - usageF * usageF * 0.55);
+    const fyF = -muF * nF * Math.sin(1.3 * Math.atan(10 * aF)) * (1 - c.brake * 0.3 * (spec.bias ?? 0.6)) * Math.sqrt(1 - usageF * usageF * 0.55);
 
     // rear axle
     const vLatR = vs + AXLE_R * this.r;
@@ -302,7 +302,7 @@ export class Vehicle {
     if (drift) gripR *= Math.sqrt(Math.max(0.22, 1 - usage * usage * 0.82)) * (1 - spin * 0.25);
     else gripR *= Math.sqrt(Math.max(0.6, 1 - usage * usage * 0.5));
     if (c.handbrake) gripR *= drift ? 0.36 : 0.72;
-    gripR *= 1 - c.brake * 0.12;
+    gripR *= 1 - c.brake * 0.3 * (1 - (spec.bias ?? 0.6));
     const shape = drift ? spec.driftShape : 1.25;
     const fyR = -gripR * Math.sin(shape * Math.atan((drift ? 8.5 : 11) * aR));
 
@@ -394,16 +394,20 @@ export class Vehicle {
 export function tunedSpec(spec: CarSpec, tune: Tune): CarSpec {
   const stage = Math.max(0, Math.min(3, Math.round(tune.stage)));
   const loud = tune.tips > 0 || stage > 0;
+  // tyre compound: sport, drift, slick
+  const grip = [1, 0.95, 1.12][tune.tyre];
   return {
     ...spec,
     torque: spec.torque * STAGE_TORQUE[stage],
     power: Math.round(spec.power * STAGE_TORQUE[stage]),
     redline: spec.redline + stage * 200,
-    muF: spec.muF * (1 + stage * 0.02),
-    muR: spec.muR * (1 + stage * 0.02),
+    muF: spec.muF * (1 + stage * 0.02) * grip,
+    muR: spec.muR * (1 + stage * 0.02) * grip,
+    drag: spec.drag * (1 - stage * 0.04),
+    bias: tune.brakeBias,
     brake: spec.brake * (1 + stage * 0.04),
-    // an angle kit lets the rear go and hold bigger slides
-    muRDrift: spec.muRDrift * (tune.angleKit ? 0.95 : 1),
+    // an angle kit lets the rear go and hold bigger slides; drift tyres do it even more
+    muRDrift: spec.muRDrift * (1 - (tune.angle / 25) * 0.07) * [1, 0.9, 1.14][tune.tyre],
     sound: loud
       ? { ...spec.sound, exhaust: spec.sound.exhaust * (1 + stage * 0.12 + (tune.tips ? 0.2 : 0)), pops: Math.min(1.2, spec.sound.pops + stage * 0.15 + (tune.tips ? 0.25 : 0)), whistle: spec.turbo ? spec.sound.whistle * (1 + stage * 0.15) : spec.sound.whistle }
       : spec.sound,

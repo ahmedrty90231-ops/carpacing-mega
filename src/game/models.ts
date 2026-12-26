@@ -29,6 +29,8 @@ interface ModelDef {
   classify: (label: string, mat: string) => Part;
 }
 
+const REPO_MODELS = "https://raw.githubusercontent.com/ahmedrty90231-ops/carpacing-mega/main/public/models";
+
 export const MODEL_DEFS: Record<DetailedId, ModelDef> = {
   cls63: {
     file: "cls63.glb",
@@ -335,10 +337,14 @@ function cutDoor(body: Item[], def: NonNullable<ModelDef["door"]>, offset: THREE
 
 export async function loadDetailed(id: DetailedId, loader: GLTFLoader, onProgress?: (p: number) => void) {
   const def = MODEL_DEFS[id];
-  const url = `${import.meta.env.BASE_URL}models/${def.file}`;
-  const gltf = await loader.loadAsync(url, (e) => onProgress?.(Math.min(1, e.loaded / (e.total || def.bytes)))).catch((e: unknown) => {
-    console.error(`[GLB ${id}] failed to load ${new URL(url, location.href).href}: ${e instanceof Error ? e.message : String(e)}`, e);
-    throw e;
+  const progress = (e: ProgressEvent) => onProgress?.(Math.min(1, e.loaded / (e.total || def.bytes)));
+  // the files next to the page first; a host that serves only index.html gets them from the repository
+  const local = `${import.meta.env.BASE_URL}models/${def.file}`;
+  const gltf = await loader.loadAsync(local, progress).catch((e: unknown) => {
+    console.warn(`[GLB ${id}] ${local} unavailable (${e instanceof Error ? e.message : String(e)}), trying the repository copy`);
+    const remote = loader.loadAsync(`${REPO_MODELS}/${def.file}`, progress);
+    // the M5 was uploaded under its long name first
+    return id === "m5" ? remote.catch(() => loader.loadAsync(`${REPO_MODELS}/2018_bmw_m5_f90.glb`, progress)) : remote;
   });
   const scene = gltf.scene;
   scene.updateMatrixWorld(true);
@@ -408,11 +414,25 @@ export async function loadDetailed(id: DetailedId, loader: GLTFLoader, onProgres
     } else body.push(item);
   });
 
-  if (def.findWheel) step(id, "steering wheel", () => extractWheel(body, steering));
+  if (def.findWheel)
+    step(id, "steering wheel", () => {
+      const b = [...body];
+      const s = [...steering];
+      extractWheel(b, s);
+      body.splice(0, body.length, ...b);
+      steering.splice(0, steering.length, ...s);
+    });
+  // moving the cabin to the right is cosmetic: if it throws, the factory left-hand cabin stays
+  let rhd = false;
   if (def.rhd)
     step(id, "right-hand drive", () => {
-      mirrorAcross(body);
-      mirrorAcross(steering);
+      const b = body.map((it) => ({ ...it }));
+      const s = steering.map((it) => ({ ...it }));
+      mirrorAcross(b);
+      mirrorAcross(s);
+      body.splice(0, body.length, ...b);
+      steering.splice(0, steering.length, ...s);
+      rhd = true;
     });
 
   // ---------------- assemble ----------------
@@ -474,7 +494,7 @@ export async function loadDetailed(id: DetailedId, loader: GLTFLoader, onProgres
     eye = [centre.x, THREE.MathUtils.clamp(centre.y + def.eye[0], def.eye[1], def.eye[2]), centre.z + 0.5];
   };
   if (steering.length) step(id, "steering wheel rig", buildWheel);
-  if (def.rhd && !steering.length) eye = [0.36, 1.06, 0.3];
+  if (rhd && !steering.length) eye = [0.36, 1.06, 0.3];
   const door = def.door;
   if (door) step(id, "driver door", () => chassis.add(cutDoor(body, door, offset, scale)));
   addMerged(chassis, body);

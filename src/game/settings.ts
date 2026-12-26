@@ -50,7 +50,7 @@ export interface Settings {
   /** one-time repair of saves with a black Priora has run */
   prioraSilver: boolean;
   /** ride height and camber remembered per car */
-  setups: Partial<Record<CarId, { rideHeight: number; camber: number }>>;
+  setups: Partial<Record<CarId, { rideHeight: number; camber: number; stiffness?: number }>>;
 }
 
 const isTouch = typeof window !== "undefined" && ("ontouchstart" in window || navigator.maxTouchPoints > 0);
@@ -138,8 +138,8 @@ export function setTune(patch: Partial<Tune>) {
 /** Switch cars, keeping each car's own stance (clearance and camber). */
 export function selectCar(car: CarId) {
   if (car === current.car) return;
-  const setups = { ...current.setups, [current.car]: { rideHeight: current.rideHeight, camber: current.camber } };
-  const next = setups[car] ?? { rideHeight: 0, camber: 1 };
+  const setups = { ...current.setups, [current.car]: { rideHeight: current.rideHeight, camber: current.camber, stiffness: current.stiffness } };
+  const next = { rideHeight: 0, camber: 1, stiffness: 1, ...setups[car] };
   setSettings({ car, setups, paint: current.paints[car] ?? DEFAULT_PAINT[car], ...next });
 }
 
