@@ -4,10 +4,12 @@
  * wheel up to ±110° and then re-grip, one hand at a time.
  */
 import * as THREE from "three";
+import type { RimData } from "./steering";
 
 const UPPER_LEN = 0.3;
 const FORE_LEN = 0.28;
-const LIMIT = (110 * Math.PI) / 180;
+const DEG = Math.PI / 180;
+const DEFAULT_RADIUS = 0.17;
 
 function grain() {
   const c = document.createElement("canvas");
@@ -122,17 +124,21 @@ export class Driver {
   private lastRot = 0;
   /** seconds the wheel has been (almost) still */
   private still = 0;
+  /** how far a hand follows the rim before re-gripping: a bigger wheel means a shorter arc */
+  private limit: number;
 
   constructor(
     private centre: THREE.Vector3,
     private axis: THREE.Vector3,
-    private radius: number,
+    private rimData: RimData | null,
     eye: THREE.Vector3,
     wheel: THREE.Object3D | null = null,
     /** direction of the wheel's local Y rotation that is clockwise for the driver */
     private sign = 1,
   ) {
     this.group.name = "driver";
+    const radius = rimData?.profile[9] ?? DEFAULT_RADIUS;
+    this.limit = THREE.MathUtils.clamp(110 * DEG * (0.175 / radius), 80 * DEG, 110 * DEG);
     this.up = Y.clone().addScaledVector(axis, -axis.y).normalize();
     this.right = this.up.clone().cross(axis).normalize();
     const at = (x: number, y: number, z: number) => V(eye.x + x, eye.y + y, eye.z + z);
@@ -231,11 +237,24 @@ export class Driver {
     this.arms.forEach((a) => this.pose(a, 0, 0));
   }
 
+  /** Point on the rim centre line at a world angle; flat bottoms turn with the wheel. */
   private rim(angle: number, out = new THREE.Vector3()) {
+    let radius = DEFAULT_RADIUS;
+    let depth = 0;
+    if (this.rimData) {
+      const { profile, depth: along } = this.rimData;
+      const n = profile.length;
+      const f = (((((angle - this.lastRot) / (Math.PI * 2)) * n) % n) + n) % n;
+      const i = Math.floor(f) % n;
+      const j = (i + 1) % n;
+      radius = THREE.MathUtils.lerp(profile[i], profile[j], f - Math.floor(f));
+      depth = THREE.MathUtils.lerp(along[i], along[j], f - Math.floor(f));
+    }
     return out
       .copy(this.centre)
-      .addScaledVector(this.right, Math.sin(angle) * this.radius)
-      .addScaledVector(this.up, Math.cos(angle) * this.radius);
+      .addScaledVector(this.axis, depth)
+      .addScaledVector(this.right, Math.sin(angle) * radius)
+      .addScaledVector(this.up, Math.cos(angle) * radius);
   }
 
   private wristAt(angle: number) {
@@ -251,7 +270,7 @@ export class Driver {
     const reach = (UPPER_LEN + FORE_LEN) * 0.965;
     for (let i = 0; i < 40; i++) {
       let far = 0;
-      for (let o = -LIMIT; o <= LIMIT; o += LIMIT / 4) far = Math.max(far, s.distanceTo(this.wristAt((side * Math.PI) / 2 + o)));
+      for (let o = -this.limit; o <= this.limit; o += this.limit / 4) far = Math.max(far, s.distanceTo(this.wristAt((side * Math.PI) / 2 + o)));
       if (far <= reach) break;
       s.lerp(home, 0.04);
     }
@@ -332,14 +351,14 @@ export class Driver {
         a.offset += turned;
         // a resting wheel is always held at 9 and 3: pinned to the rim while it is turned less
         // than the limit, otherwise the hands return to those positions
-        const home = Math.abs(rot) <= LIMIT ? rot : 0;
+        const home = Math.abs(rot) <= this.limit ? rot : 0;
         const settle = this.still > 0.25 && Math.abs(a.offset - home) > 0.2;
-        if ((Math.abs(a.offset) > LIMIT || settle) && !other.regrip) {
-          const to = settle ? home : a.offset - Math.sign(a.offset) * LIMIT * 0.95;
-          a.regrip = { from: THREE.MathUtils.clamp(a.offset, -LIMIT, LIMIT), to, t: 0 };
+        if ((Math.abs(a.offset) > this.limit || settle) && !other.regrip) {
+          const to = settle ? home : a.offset - Math.sign(a.offset) * this.limit * 0.95;
+          a.regrip = { from: THREE.MathUtils.clamp(a.offset, -this.limit, this.limit), to, t: 0 };
         }
         // waiting for the other hand: hold still and let the rim slide through the glove
-        a.offset = THREE.MathUtils.clamp(a.offset, -LIMIT, LIMIT);
+        a.offset = THREE.MathUtils.clamp(a.offset, -this.limit, this.limit);
         angle = a.offset;
       }
       this.pose(a, angle, lift);

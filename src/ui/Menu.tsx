@@ -151,14 +151,35 @@ function Multiplayer({ hud, engine, settings, onDrive, invite }: Props) {
           <Label>Игроки {players.length + 1}/8</Label>
           <div className="space-y-1 text-sm">
             <div className="font-semibold">● {settings.nickname} (вы)</div>
-            {players.map((p) => (
-              <div key={p.id} className="flex items-center justify-between">
-                <span>● {p.name}</span>
-                {role === "host" && (
-                  <button className="btn h-7 px-2 text-xs" onClick={() => engine.kick(p.id)}>Удалить</button>
-                )}
-              </div>
-            ))}
+            {players.map((p) => {
+              const f = hud.friends.find((x) => x.id === p.id);
+              return (
+                <div key={p.id}>
+                  <div className="flex items-center justify-between gap-1">
+                    <span className="min-w-0 flex-1 truncate">● {p.name}</span>
+                    <button
+                      data-goto={p.id}
+                      className="btn h-7 px-2 text-xs"
+                      disabled={!f}
+                      onClick={() => {
+                        engine.goToFriend(p.id);
+                        onDrive();
+                      }}
+                    >
+                      К другу
+                    </button>
+                    {role === "host" && (
+                      <button className="btn h-7 px-2 text-xs" onClick={() => engine.kick(p.id)}>Удалить</button>
+                    )}
+                  </div>
+                  {f && (
+                    <div data-net-stat className="pl-3 text-[11px] tabular-nums" style={{ color: "var(--muted)" }}>
+                      state: {f.packets} {f.via && `(${f.via})`} · x {f.x.toFixed(1)}, z {f.z.toFixed(1)}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
           </div>
           <div className="mt-3 flex gap-2">
             <button className="btn btn-on h-11 flex-1" onClick={onDrive}>За руль</button>

@@ -2,7 +2,10 @@
  * Serverless multiplayer. Public MQTT brokers (WebSocket) carry the signalling in the topic
  * grand-parking/v1/<code>. A guest is admitted and synchronised over MQTT at once; WebRTC is
  * raised in the background and takes over (data and voice) as soon as its channel opens.
- * The host is the authority for room settings and relays guests to each other (star).
+ * The host is the authority for room settings and relays guests' chat and looks (star).
+ *
+ * Car state is separate from all of that: every player publishes it to <room>/state from the
+ * moment of join / welcome and moves it onto the DataChannel only while that channel is healthy.
  */
 import mqtt, { type MqttClient } from "mqtt";
 import type { CarId, MapId, RoofType, TimeOfDay } from "./settings";
@@ -15,8 +18,6 @@ const BROKER_TIMEOUT = 8000;
 /** how long a guest waits for the host, and how often it repeats the request */
 const JOIN_TIMEOUT = 15000;
 const JOIN_REPEAT = 2500;
-/** ms between relayed position updates (≈14 Hz) */
-const RELAY_STEP = 72;
 const PING_EVERY = 2000;
 const MAX_MISSED_PINGS = 7;
 
@@ -76,13 +77,45 @@ export interface PlayerInfo {
 export type Snapshot = number[];
 export const FLAG = { head: 1, brake: 2, reverse: 4, left: 8, right: 16, horn: 32, door: 64, talk: 128 };
 
+/** One state packet. `n` is a per-sender counter, so a packet that arrives twice counts once. */
+export interface CarState {
+  id: string;
+  n: number;
+  x: number;
+  y: number;
+  z: number;
+  yaw: number;
+  speed: number;
+  steer: number;
+  carId: CarId;
+  color: string;
+  tuning?: Tune;
+  lights: number;
+  /** full animation snapshot */
+  s: Snapshot;
+}
+
+/** Reject packets that would throw a car to NaN or infinity; repair the rest. */
+function cleanState(p: CarState): Snapshot | null {
+  if (![p.x, p.y, p.z, p.yaw].every((v) => Number.isFinite(v) && Math.abs(v) < 1e5)) return null;
+  const s = Array.from({ length: 16 }, (_, i) => (Number.isFinite(p.s?.[i]) ? p.s[i] : 0));
+  s[0] = p.x;
+  s[1] = p.y;
+  s[2] = p.z;
+  s[3] = p.yaw;
+  s[4] = Number.isFinite(p.steer) ? p.steer : 0;
+  s[8] = Number.isFinite(p.speed) ? p.speed : 0;
+  s[12] = Number.isFinite(p.lights) ? p.lights : 0;
+  return s;
+}
+
 export type Msg =
   | { t: "voice"; id: string; d: string }
   | { t: "welcome"; you: string; players: PlayerInfo[]; time: TimeOfDay; map: MapId; host: [number, number, number, number]; slot: number }
   | { t: "join"; p: PlayerInfo }
   | { t: "leave"; id: string }
   | { t: "look"; p: PlayerInfo }
-  | { t: "s"; id: string; s: Snapshot }
+  | { t: "state"; p: CarState }
   | { t: "chat"; id: string; name: string; text: string }
   | { t: "room"; time: TimeOfDay; map: MapId }
   | { t: "full" }
@@ -94,6 +127,8 @@ export interface NetHandlers {
   onLook: (p: PlayerInfo) => void;
   onLeave: (id: string) => void;
   onState: (id: string, s: Snapshot) => void;
+  /** where the host stood at the moment of welcome; called before the players are announced */
+  onHostPose: (host: [number, number, number, number], hostId: string) => void;
   onChat: (name: string, text: string) => void;
   onRoom: (time: TimeOfDay, map: MapId) => void;
   onWelcome: (time: TimeOfDay, map: MapId, host: [number, number, number, number], slot: number) => void;
@@ -143,9 +178,9 @@ export class Net {
   /** bumped on every close() so that stale async work stops */
   private session = 0;
   private pinger = 0;
-  /** newest unsent position of every car for the relayed links */
-  private outbox = new Map<string, Msg & { t: "s" }>();
-  private flusher = 0;
+  /** state packets received from each player, for the debug counter */
+  stats = new Map<string, { count: number; last: number; via: "MQTT" | "P2P" }>();
+  private seq = 0;
   private rejoining = false;
   private taken = false;
   private voiceTrack: MediaStreamTrack | null = null;
@@ -311,7 +346,7 @@ export class Net {
       };
       const timer = setTimeout(() => finish(false), BROKER_TIMEOUT);
       client.on("error", (e) => console.warn("MQTT:", url, e.message));
-      client.once("connect", () => client.subscribe(topic, { qos: 1 }, (err) => finish(!err)));
+      client.once("connect", () => client.subscribe([topic, topic + "/state"], { qos: 1 }, (err) => finish(!err)));
     });
   }
 
@@ -321,8 +356,9 @@ export class Net {
     this.broker = options.hostname ?? options.host ?? "";
     const topic = TOPIC + code;
     client.on("message", (t, payload) => {
-      if (this.client !== client || t !== topic) return;
+      if (this.client !== client || (t !== topic && t !== topic + "/state")) return;
       try {
+        if (t !== topic) return this.takeState(JSON.parse(payload.toString()) as CarState, "MQTT");
         const s = JSON.parse(payload.toString()) as Signal;
         if (s && typeof s.from === "string" && s.from !== this.selfId) this.signal(s);
       } catch (e) {
@@ -526,7 +562,7 @@ export class Net {
 
   // ------------------------------------------------------------- game messages
   private send(link: Link, m: Msg) {
-    if (link.relay) this.publish({ to: link.id, k: "data", m }, this.code, m.t === "s" || m.t === "voice" ? 0 : 1);
+    if (link.relay) this.publish({ to: link.id, k: "data", m }, this.code, m.t === "state" || m.t === "voice" ? 0 : 1);
     else if (link.dc?.readyState === "open") link.dc.send(JSON.stringify(m));
   }
 
@@ -535,8 +571,34 @@ export class Net {
     this.publish({ to: link.id, k: "data", m: { t: "welcome", you: link.id, players: [this.me, ...others], ...this.h.room(), host: this.h.hostPose(), slot: others.length + 1 } });
   }
 
+  /** A state packet from either transport, matched by the id the player joined with. */
+  private takeState(p: CarState, via: "MQTT" | "P2P") {
+    if (!p || p.id === this.selfId) return;
+    const known = this.players.get(p.id);
+    if (!known) return;
+    const link = this.links.get(p.id);
+    if (link) link.missed = 0;
+    const s = cleanState(p);
+    const stat = this.stats.get(p.id) ?? { count: 0, last: -1, via };
+    // the same packet may come over both transports; a much lower number is a restarted sender
+    if (!s || (p.n <= stat.last && stat.last - p.n < 100)) return;
+    this.stats.set(p.id, { count: stat.count + 1, last: p.n, via });
+    // a missed "look" message is repaired by the state stream
+    if (p.carId !== known.car || p.color !== known.paint || (p.tuning && JSON.stringify(p.tuning) !== JSON.stringify(known.tune))) {
+      const next = { ...known, car: p.carId, paint: String(p.color), tune: p.tuning };
+      this.players.set(p.id, next);
+      this.h.onLook(next);
+    }
+    this.h.onState(p.id, s);
+  }
+
   private incoming(link: Link, m: Msg) {
     const id = link.id;
+    if (m.t === "state") {
+      // the channel is point to point: the sender is whoever sits at the other end
+      this.takeState({ ...m.p, id }, "P2P");
+      return;
+    }
     if (m.t === "voice") {
       const speaker = this.side === "host" ? id : m.id;
       this.h.onVoice(speaker, m.d, speaker === id && !link.relay && !!link.audio);
@@ -549,6 +611,7 @@ export class Net {
       if (!waiting) return;
       this.waiting = null;
       this.role = "client";
+      this.h.onHostPose(m.host, id);
       m.players.forEach((p) => {
         this.players.set(p.id, p);
         this.h.onJoin(p);
@@ -559,7 +622,7 @@ export class Net {
       return;
     }
     if (!this.players.has(id)) return;
-    if (m.t === "s" || m.t === "chat") m.id = id;
+    if (m.t === "chat") m.id = id;
     else if (m.t === "look") m.p.id = id;
     else return;
     this.receive(m);
@@ -579,9 +642,6 @@ export class Net {
       case "look":
         this.players.set(m.p.id, m.p);
         this.h.onLook(m.p);
-        break;
-      case "s":
-        this.h.onState(m.id, m.s);
         break;
       case "chat":
         this.h.onChat(m.name, m.text);
@@ -614,23 +674,11 @@ export class Net {
     });
     const relayed = this.relayedIds(except);
     if (!relayed.length) return;
-    // positions leave on their own ~14 Hz timer to spare the public broker
-    if (m.t === "s") this.outbox.set(m.id, m);
-    else this.publish({ to: relayed, k: "data", m }, this.code, m.t === "voice" ? 0 : 1);
-  }
-
-  private flush() {
-    this.outbox.forEach((m, id) => {
-      const to = this.relayedIds(id);
-      if (to.length) this.publish({ to, k: "data", m }, this.code, 0);
-    });
-    this.outbox.clear();
+    this.publish({ to: relayed, k: "data", m }, this.code, m.t === "voice" ? 0 : 1);
   }
 
   private startPing() {
     clearInterval(this.pinger);
-    clearInterval(this.flusher);
-    this.flusher = window.setInterval(() => this.flush(), RELAY_STEP);
     this.pinger = window.setInterval(() => {
       if (!this.client?.connected) return;
       this.links.forEach((l) => {
@@ -657,13 +705,31 @@ export class Net {
   private drop(id: string) {
     const link = this.links.get(id);
     if (link) this.closeLink(link);
+    this.stats.delete(id);
     if (!this.players.delete(id)) return;
     this.h.onLeave(id);
     this.broadcast({ t: "leave", id });
   }
 
-  sendState(s: Snapshot) {
-    this.broadcast({ t: "s", id: this.selfId, s });
+  /**
+   * Over the DataChannel where it is open and connected, over MQTT as long as anybody in the
+   * room cannot be reached that way (including other guests, who have no channel to us).
+   */
+  sendState(state: Omit<CarState, "id" | "n">) {
+    if (!this.role || !this.players.size) return;
+    const p: CarState = { ...state, id: this.selfId, n: ++this.seq };
+    const direct = new Set<string>();
+    this.links.forEach((l) => {
+      if (l.dc?.readyState !== "open" || l.pc?.connectionState !== "connected") return;
+      try {
+        l.dc.send(JSON.stringify({ t: "state", p } satisfies Msg));
+        direct.add(l.id);
+      } catch (e) {
+        console.warn("state:", e);
+      }
+    });
+    if ([...this.players.keys()].every((id) => direct.has(id))) return;
+    if (this.client?.connected) this.client.publish(TOPIC + this.code + "/state", JSON.stringify(p), { qos: 0 });
   }
   sendChat(text: string) {
     this.broadcast({ t: "chat", id: this.selfId, name: this.me.name, text });
@@ -703,10 +769,9 @@ export class Net {
     this.waiting?.reject(new Error("Отменено"));
     this.waiting = null;
     clearInterval(this.pinger);
-    clearInterval(this.flusher);
     // give the goodbye a moment to leave
     this.teardown(this.side ? 250 : 0);
-    this.outbox.clear();
+    this.stats.clear();
     this.players.clear();
     this.rejoining = false;
     this.status = "online";

@@ -125,10 +125,54 @@ export const SHOWCASE_ROUTE: [number, number][] = [
   [195, 97],
 ];
 
-/** Centre-line corners of the traffic loops (driven in order, on the right) and their car count. */
-export const TRAFFIC_LOOPS: { corners: [number, number][]; cars: number }[] = [
-  { corners: [[400, 260], [-400, 260], [-400, -400], [400, -400]], cars: 6 },
-  { corners: [[-60, 100], [115, 100], [115, -140], [200, -140], [200, 180], [-60, 180]], cars: 5 },
-  { corners: [[-60, -140], [-230, -140], [-230, -400], [-60, -400]], cars: 3 },
-  { corners: [[200, -400], [200, -140], [400, -140], [400, -400]], cars: 2 },
+/**
+ * Closed traffic routes as lane coordinates (already in the right-hand lane): [x, z, turn radius].
+ * The roundabout is driven anticlockwise through dense points with no rounding.
+ */
+export type Waypoint = [x: number, z: number, radius: number];
+
+const LANE = 3.5;
+/** rectilinear loop given by road centre lines -> right-hand lane */
+function lane(corners: [number, number][]): Waypoint[] {
+  const n = corners.length;
+  const right = (a: [number, number], b: [number, number]) => [-Math.sign(b[1] - a[1]), Math.sign(b[0] - a[0])];
+  return corners.map((c, i) => {
+    const prev = corners[(i + n - 1) % n];
+    const next = corners[(i + 1) % n];
+    const r1 = right(prev, c);
+    const r2 = right(c, next);
+    const turn = (c[0] - prev[0]) * (next[1] - c[1]) - (c[1] - prev[1]) * (next[0] - c[0]);
+    // right turns hug the kerb, so they use a tighter arc
+    return [c[0] + (r1[0] + r2[0]) * LANE, c[1] + (r1[1] + r2[1]) * LANE, turn > 0 ? 4.5 : 11];
+  });
+}
+
+/** anticlockwise arc of the roundabout lane, degrees from east towards north */
+function arc(from: number, to: number): Waypoint[] {
+  const out: Waypoint[] = [];
+  for (let d = from; d <= to; d += 9) out.push([ROUNDABOUT.x + 26.5 * Math.cos((d * Math.PI) / 180), ROUNDABOUT.z - 26.5 * Math.sin((d * Math.PI) / 180), 0]);
+  return out;
+}
+
+/** true when the point is on asphalt: a street or the roundabout */
+export function onAsphalt(x: number, z: number, margin = 0) {
+  const r = Math.hypot(x - ROUNDABOUT.x, z - ROUNDABOUT.z);
+  if (r < ROUNDABOUT.inner + margin) return false;
+  if (r < ROUNDABOUT.outer - margin) return true;
+  return ROADS.some((q) => {
+    const t = q.axis === "x" ? x : z;
+    const across = q.axis === "x" ? z : x;
+    return t > q.from - q.width / 2 && t < q.to + q.width / 2 && Math.abs(across - q.at) <= q.width / 2 - margin;
+  });
+}
+
+export const TRAFFIC_ROUTES: { points: Waypoint[]; cars: number }[] = [
+  { points: lane([[400, 260], [-400, 260], [-400, -400], [400, -400]]), cars: 5 },
+  { points: lane([[-60, 100], [115, 100], [115, -140], [200, -140], [200, 180], [-60, 180]]), cars: 3 },
+  { points: lane([[-60, -140], [-230, -140], [-230, -400], [-60, -400]]), cars: 2 },
+  { points: lane([[200, -400], [200, -140], [400, -140], [400, -400]]), cars: 2 },
+  // central avenue westbound -> roundabout -> south
+  { points: [[-56.5, 183.5, 11], [-56.5, 96.5, 11], [-188, 96.5, 8], ...arc(24, 249), [-233.5, 140, 8], [-233.5, 183.5, 11]], cars: 2 },
+  // from the south -> roundabout -> central avenue eastbound
+  { points: [[-226.5, 176.5, 4.5], [-226.5, 139, 8], ...arc(288, 342), [-190, 103.5, 8], [-63.5, 103.5, 4.5], [-63.5, 176.5, 4.5]], cars: 2 },
 ];

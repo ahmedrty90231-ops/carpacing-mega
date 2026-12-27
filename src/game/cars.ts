@@ -13,6 +13,7 @@ import { planeNormal } from "./geo";
 import { cleanTune, type Tune } from "./tuning";
 import { tuneOf } from "./settings";
 import { Driver } from "./driver";
+import { PIVOT, rigSteering, type RimData } from "./steering";
 import { headlightTexture } from "./world";
 
 const THREE_REPO = "https://raw.githubusercontent.com/mrdoob/three.js/dev/examples";
@@ -182,9 +183,10 @@ function prepare(t: Template, id: CarId) {
     }
   };
   if (!isDetailed(id)) step("steering pivot", () => repivotWheel(root));
+  step("steering rig", () => rigSteering(root, id === "supra" ? 1 : id === "concept" ? 0 : -1, id));
   const eye = new THREE.Vector3(...((root.userData.eye as [number, number, number] | undefined) ?? [-0.36, 1, 0.24]));
   if (!root.userData.eye) {
-    const wheel = root.getObjectByName("steering_wheel");
+    const wheel = root.getObjectByName(PIVOT);
     if (wheel) {
       root.updateMatrixWorld(true);
       const w = wheel.getWorldPosition(new THREE.Vector3());
@@ -485,7 +487,7 @@ export class CarVisual {
       this.pivots.push(this.model.getObjectByName("pivot_" + k)!);
       this.spins.push(this.model.getObjectByName("spin_" + k)!);
     }
-    this.steeringWheel = this.model.getObjectByName("steering_wheel") ?? this.model.getObjectByName("InteriorSteeringCylinder") ?? null;
+    this.steeringWheel = this.model.getObjectByName(PIVOT) ?? null;
     if (this.steeringWheel) {
       this.steeringBase.copy(this.steeringWheel.quaternion);
       // turn clockwise for the driver whichever way the column axis points
@@ -609,12 +611,8 @@ export class CarVisual {
     const axis = wheel ? new THREE.Vector3(0, 1, 0).applyQuaternion(wheel.getWorldQuaternion(new THREE.Quaternion())) : new THREE.Vector3(0, 0.35, 0.94);
     if (axis.z < 0) axis.negate();
     if (axis.z < 0.5) axis.set(0, 0.35, 0.94);
-    let radius = (wheel?.userData.radius as number | undefined) ?? 0;
-    if (wheel && !radius) {
-      const size = new THREE.Box3().setFromObject(wheel).getSize(new THREE.Vector3());
-      radius = size.x / 2;
-    }
-    this.driver = new Driver(centre, axis.normalize(), THREE.MathUtils.clamp(radius ? radius * 0.92 : 0.17, 0.14, 0.19), this.eye, wheel, this.steeringSign);
+    const rim = (wheel?.userData.rim as RimData | undefined) ?? null;
+    this.driver = new Driver(centre, axis.normalize(), rim, this.eye, wheel, this.steeringSign);
     this.chassis.add(this.driver.group);
   }
 
@@ -659,7 +657,7 @@ export class CarVisual {
       const r = wheel.userData.radius as number;
       const ring = new THREE.Mesh(new THREE.TorusGeometry(r * 0.9, 0.0045, 6, 72), this.stitch);
       ring.rotation.x = Math.PI / 2;
-      ring.position.y = 0.022 * -this.steeringSign;
+      ring.position.y = 0.022 * -this.steeringSign + ((wheel.userData.rim as RimData | undefined)?.depth[9] ?? 0);
       ring.visible = false;
       ring.name = "stitch";
       wheel.add(ring);
@@ -694,8 +692,11 @@ export class CarVisual {
       // where "towards the driver" and "up" are in the space of the steering pivot
       const inverse = wheel.getWorldQuaternion(new THREE.Quaternion()).invert();
       const axis = new THREE.Vector3(0, -this.steeringSign, 0);
-      this.sport = buildSportWheel(wheel.userData.radius as number, axis, new THREE.Vector3(0, 1, 0).applyQuaternion(inverse), this.leather, this.markMat);
+      const rim = wheel.userData.rim as RimData;
+      // same centre line as the stock rim, so the gloves stay on either wheel
+      this.sport = buildSportWheel(rim.profile[9] / 0.95, axis, new THREE.Vector3(0, 1, 0).applyQuaternion(inverse), this.leather, this.markMat);
       this.sport.visible = false;
+      this.sport.position.y = rim.depth[9];
       wheel.add(this.sport);
     }
     const k = this.measured;

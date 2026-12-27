@@ -3,6 +3,7 @@
  * same spoilers, splitters, rims and plates fit the procedural, sample and Sketchfab models.
  */
 import * as THREE from "three";
+import { buildSpoiler, sampleDeck, SPOILER_CARBON, type DeckMap } from "./spoilers";
 import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js";
 import { components, splitTriangles } from "./geo";
 import type { Tune } from "./tuning";
@@ -17,6 +18,7 @@ export interface Measure {
   deckY: number;
   deckZ: number;
   deckW: number;
+  deck: DeckMap;
   sillY: number;
   sillX: number;
   fenderX: number;
@@ -54,8 +56,10 @@ const meshesOf = (root: THREE.Object3D) => {
 export function measure(root: THREE.Object3D): Measure {
   const points: number[] = [];
   const v = new THREE.Vector3();
+  const solid: THREE.Mesh[] = [];
   for (const m of meshesOf(root)) {
-    if (under(m, /^(pivot_|steering_wheel)/)) continue;
+    if (under(m, /^(pivot_|steerPivot)/) || m.name === "ao") continue;
+    solid.push(m);
     const p = m.geometry.attributes.position;
     for (let i = 0; i < p.count; i++) {
       v.fromBufferAttribute(p, i).applyMatrix4(m.matrixWorld);
@@ -86,6 +90,7 @@ export function measure(root: THREE.Object3D): Measure {
     noseY: scan(nose, (_x, y) => y, false, 0.2),
     noseW: scan(nose, (x) => Math.abs(x), true, 0.85),
     deckY,
+    deck: sampleDeck(solid, rearZ),
     deckZ: scan((x, y, z) => deck(x, y, z) && y > deckY - 0.02, (_x, _y, z) => z, true, rearZ - 0.3),
     deckW: Math.min(0.82, scan((x, y, z) => z > rearZ - 0.45 && z < rearZ - 0.2 && y > deckY - 0.25 && y < deckY && x > 0, (x) => x, true, 0.75)),
     sillY: scan(sill, (_x, y) => y, false, 0.18),
@@ -156,7 +161,7 @@ export function zoneMaterial(source: THREE.MeshStandardMaterial, uniforms: { val
  * so that the live mirror can take exactly that place.
  */
 export function findMirror(root: THREE.Object3D, eye: THREE.Vector3): Mirror {
-  const meshes = meshesOf(root).filter((m) => !under(m, /^(pivot_|steering_wheel)/));
+  const meshes = meshesOf(root).filter((m) => !under(m, /^(pivot_|steerPivot)/));
   let best: THREE.Box3 | null = null;
   const size = new THREE.Vector3();
   const c = new THREE.Vector3();
@@ -256,10 +261,6 @@ function sweep(pts: [number, number][], width: number) {
   return g;
 }
 
-const airfoil = (chord: number, t: number): [number, number][] => [
-  [-chord / 2, 0], [-chord * 0.4, t], [-chord * 0.1, t * 1.15], [chord / 2, t * 0.5], [chord / 2, t * 0.1], [0, -t * 0.25], [-chord * 0.4, -t * 0.3],
-];
-
 export function exhaustPoints(k: Measure, tips: number): THREE.Vector3[] {
   const y = k.diffY + 0.13;
   const z = k.bumperZ - 0.06;
@@ -272,29 +273,7 @@ export function buildKit(k: Measure, t: Tune, paint: THREE.Material) {
   g.name = "kit";
   const skin = t.kitPaint ? paint : CARBON;
   const trim = t.trim === "chrome" ? STEEL : t.trim === "black" ? BLACK_CHROME : CARBON;
-  const { deckY: y, deckZ: z, deckW: w } = k;
-  if (t.spoiler === 1) custom(g, skin, sweep([[-0.06, 0], [0.02, 0.012], [0.07, 0.05], [0.085, 0.045], [0.06, 0]], w * 1.6), 0, y - 0.004, z);
-  if (t.spoiler === 2) custom(g, skin, sweep([[-0.16, 0], [-0.05, 0.02], [0.05, 0.055], [0.1, 0.1], [0.115, 0.092], [0.09, 0.028], [0.06, 0]], w * 1.65), 0, y - 0.012, Math.min(z, k.rearZ - 0.2) - 0.02);
-  if (t.spoiler === 3) {
-    custom(g, skin, sweep(airfoil(0.22, 0.028), w * 1.6), 0, y + 0.14, z);
-    for (const s of [-1, 1]) custom(g, skin, sweep([[-0.06, 0], [0.06, 0], [0.05, 0.14], [-0.01, 0.14]], 0.05), s * w * 0.6, y - 0.005, z);
-  }
-  if (t.spoiler === 4) {
-    custom(g, skin, sweep(airfoil(0.3, 0.032), 1.62), 0, y + 0.3, z + 0.02).rotation.x = -0.1;
-    for (const s of [-1, 1]) {
-      custom(g, CARBON, sweep([[-0.05, 0], [0.06, 0], [0.045, 0.3], [-0.005, 0.3]], 0.026), s * 0.46, y - 0.01, z - 0.01);
-      custom(g, trim, sweep([[-0.18, -0.03], [0.14, -0.08], [0.18, 0.08], [-0.14, 0.05]], 0.016), s * 0.82, y + 0.3, z + 0.02);
-    }
-  }
-  if (t.spoiler === 5) {
-    custom(g, skin, sweep(airfoil(0.32, 0.034), 1.82), 0, y + 0.42, z + 0.06).rotation.x = -0.14;
-    custom(g, CARBON, sweep(airfoil(0.11, 0.016), 1.5), 0, y + 0.47, z + 0.22).rotation.x = -0.4;
-    for (const s of [-1, 1]) {
-      const neck = new THREE.CatmullRomCurve3([[0, -0.02, -0.1], [0, 0.3, -0.1], [0, 0.48, -0.03], [0, 0.47, 0.06]].map((p) => new THREE.Vector3(...p)));
-      custom(g, STEEL, new THREE.TubeGeometry(neck, 20, 0.018, 8), s * 0.34, y, z);
-      custom(g, CARBON, sweep([[-0.2, -0.08], [0.18, -0.12], [0.22, 0.09], [-0.12, 0.05]], 0.022), s * 0.92, y + 0.42, z + 0.08);
-    }
-  }
+  buildSpoiler(g, t.spoiler, k.deck, k, t.kitPaint ? paint : SPOILER_CARBON, t.trim === "chrome" ? STEEL : BLACK_CHROME);
   if (t.splitter) {
     const n = k.noseW;
     const f = k.frontZ;

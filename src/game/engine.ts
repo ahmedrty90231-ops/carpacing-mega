@@ -70,13 +70,32 @@ export interface Hud {
   /** location explicitly chosen for the next start */
   pending: MapId | null;
   pos: { x: number; z: number; h: number };
-  friends: { x: number; z: number; name: string }[];
+  friends: Friend[];
   traffic: Obstacle[];
+}
+
+export interface Friend {
+  id: string;
+  name: string;
+  x: number;
+  z: number;
+  onScreen: boolean;
+  /** direction towards an off-screen car: 0 = up, clockwise */
+  angle: number;
+  dist: number;
+  /** state packets received from this player */
+  packets: number;
+  via: string;
 }
 
 interface Remote {
   info: PlayerInfo;
   visual: CarVisual | null;
+  /** procedural stand-in while the detailed model loads (or if it cannot) */
+  stand: THREE.Group | null;
+  fade: number;
+  /** a real state packet has arrived */
+  live: boolean;
   label: THREE.Sprite;
   mic: THREE.Sprite;
   buf: { t: number; s: Snapshot }[];
@@ -114,6 +133,8 @@ export class Engine {
   );
   private doorOpen = false;
   private remotes = new Map<string, Remote>();
+  private hostAnchor: { pose: [number, number, number, number]; id: string } | null = null;
+  private stateTimer = 0;
   private settings: Settings = getSettings();
   private unsub: () => void;
   private raf = 0;
@@ -165,7 +186,6 @@ export class Engine {
   private chatId = 0;
   private loading = 0;
   private hudTimer = 0;
-  private netTimer = 0;
   private listeners = new Set<(h: Hud) => void>();
   private fps = 60;
   private frame = 0;
@@ -282,8 +302,10 @@ export class Engine {
           r.visual.setLook(remoteLook(p));
           return;
         }
+        const prev = r && { live: r.live, buf: r.buf, cur: r.cur };
         this.removeRemote(p.id);
         this.addRemote(p, true);
+        if (prev) Object.assign(this.remotes.get(p.id)!, prev);
       },
       onLeave: (id) => {
         const r = this.remotes.get(id);
@@ -293,9 +315,17 @@ export class Engine {
       },
       onVoice: (id, data, direct) => this.voice.receive(id, data, direct),
       onAudio: (id, stream) => this.voice.attach(id, stream),
+      onHostPose: (host, hostId) => {
+        this.hostAnchor = { pose: host, id: hostId };
+      },
       onState: (id, s) => {
         const r = this.remotes.get(id);
         if (!r) return;
+        // the first real packet replaces the parking spot the car was announced at
+        if (!r.live) {
+          r.live = true;
+          r.buf.length = 0;
+        }
         const last = r.buf[r.buf.length - 1];
         if (last) r.interval += (Math.min(0.4, this.time - last.t) - r.interval) * 0.1;
         r.buf.push({ t: this.time, s });
@@ -329,6 +359,8 @@ export class Engine {
       if (t.tips || t.stage || this.settings.car === "supra") this.car?.backfire();
     };
     this.bindEvents(canvas);
+    // a timer, not the frame loop: a tab in the background must keep sending its car
+    this.stateTimer = window.setInterval(() => this.sendState(), 75);
     this.unsub = subscribeSettings(() => this.onSettings());
     this.applyQuality();
     this.world.setTime(this.settings.time);
@@ -640,7 +672,7 @@ export class Engine {
     const fx = -Math.sin(hh);
     const fz = -Math.cos(hh);
     const offsets: [number, number][] = [];
-    for (const f of [0, -6, 6, -12]) for (const s of [3.2, -3.2, 6.4, -6.4, 0]) if (f || s) offsets.push([f, s]);
+    for (const f of [0, -6, 6, -12]) for (const s of [4.5, -4.5, 8, -8, 0]) if (f || s) offsets.push([f, s]);
     let free = 0;
     for (const [f, s] of offsets) {
       const x = hx + fx * f + rx * s;
@@ -682,6 +714,7 @@ export class Engine {
   leaveRoom() {
     this.net.close();
     this.clearRemotes();
+    this.hostAnchor = null;
     this.chat = [];
   }
 
@@ -700,24 +733,93 @@ export class Engine {
     this.chat = [...this.chat.slice(-30), { id: ++this.chatId, name: String(name).slice(0, 18), text: String(text).slice(0, 160) }];
   }
 
+  private sendState() {
+    if (!this.net.role || this.disposed) return;
+    const snap = this.snapshot();
+    // in the menu the car the others see is the parked one, not the camera autopilot
+    if (this.demo) {
+      const p = this.pendingPlace ?? this.spawnPose(this.settings.map);
+      [snap[0], snap[1], snap[2], snap[3]] = [p.x, p.y, p.z, p.h];
+      snap[4] = snap[5] = snap[8] = snap[9] = snap[10] = snap[11] = snap[15] = 0;
+      snap[12] = 0;
+    }
+    const me = this.me();
+    this.net.sendState({ x: snap[0], y: snap[1], z: snap[2], yaw: snap[3], speed: snap[8], steer: snap[4], carId: me.car, color: me.paint, tuning: me.tune, lights: snap[12], s: snap });
+  }
+
+  /** Where a car is shown before its first packet: beside the host, 4.5 m to the right. */
+  private parkingSpot(id: string): Snapshot {
+    const host = this.net.role === "client" ? this.hostAnchor : null;
+    let pose: [number, number, number, number];
+    if (host) {
+      const live = this.remotes.get(host.id);
+      pose = live?.live && live.cur ? [live.cur[0], live.cur[1], live.cur[2], live.cur[3]] : host.pose;
+    } else {
+      const p = this.demo ? (this.pendingPlace ?? this.spawnPose(this.settings.map)) : this.v;
+      pose = [p.x, p.y, p.z, p.h];
+    }
+    let [x, , z, h] = pose.map((n) => (Number.isFinite(n) ? n : 0));
+    let y = 0;
+    if (host?.id === id) y = pose[1] || 0;
+    else {
+      x += Math.cos(h) * 4.5;
+      z -= Math.sin(h) * 4.5;
+    }
+    return [x, y, z, h, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0];
+  }
+
   private addRemote(info: PlayerInfo, silent = false) {
-    const label = textSprite(info.name, 384, 80);
-    label.scale.set(2.2, 0.46, 1);
-    label.visible = false;
+    const label = textSprite(info.name, 384, 80, "#fff", "rgba(10,120,190,0.92)");
     const mic = textSprite("🎤", 96, 96, "#fff", "rgba(34,164,71,0.92)");
     mic.scale.set(0.5, 0.5, 1);
     mic.visible = false;
-    this.scene.add(label, mic);
-    const r: Remote = { info, visual: null, label, mic, buf: [], cur: null, removed: false, interval: 0.05 };
+    // readable through walls and other cars
+    for (const s of [label, mic]) {
+      s.material.depthTest = false;
+      s.renderOrder = 20;
+    }
+    // a visible body at once; the detailed model fades in over it when it has arrived
+    const stand = proceduralCar(info.paint);
+    stand.rotation.order = "YXZ";
+    stand.traverse((o) => {
+      const m = o as THREE.Mesh;
+      if (m.isMesh) m.material = (m.material as THREE.Material).clone();
+    });
+    const start = this.parkingSpot(info.id);
+    stand.position.set(start[0], start[1], start[2]);
+    stand.rotation.y = start[3];
+    this.scene.add(label, mic, stand);
+    const r: Remote = { info, visual: null, stand, fade: 1, live: false, label, mic, buf: [{ t: this.time, s: start }], cur: start, removed: false, interval: 0.075 };
     this.remotes.set(info.id, r);
-    void createCar(isCarId(info.car) ? info.car : "ferrari", remoteLook(info)).then((v) => {
-      if (r.removed || this.disposed) return v.dispose();
-      r.visual = v;
-      v.root.visible = false;
-      v.root.rotation.order = "YXZ";
-      this.scene.add(v.root);
-    }).catch((e) => console.error(`[GLB] remote car ${info.car}`, e));
+    void createCar(isCarId(info.car) ? info.car : "ferrari", remoteLook(info))
+      .then((v) => {
+        if (r.removed || this.disposed) return v.dispose();
+        r.visual = v;
+        v.root.rotation.order = "YXZ";
+        const s = r.cur ?? start;
+        v.root.position.set(s[0], s[1], s[2]);
+        v.root.rotation.y = s[3];
+        this.scene.add(v.root);
+      })
+      .catch((e) => console.error(`[GLB] remote car ${info.car}`, e));
     if (!silent) this.notify(`${info.name} в комнате`);
+  }
+
+  private dropStand(r: Remote) {
+    r.stand?.traverse((o) => {
+      const m = o as THREE.Mesh;
+      if (m.isMesh) (m.material as THREE.Material).dispose();
+    });
+    r.stand?.removeFromParent();
+    r.stand = null;
+  }
+
+  /** Teleport beside another player. */
+  goToFriend(id: string) {
+    const s = this.remotes.get(id)?.cur;
+    if (!s) return;
+    this.spawnNear([s[0], s[1], s[2], s[3]], 1);
+    this.fade = 0.8;
   }
 
   private removeRemote(id: string) {
@@ -725,6 +827,7 @@ export class Engine {
     if (!r) return;
     r.removed = true;
     r.visual?.dispose();
+    this.dropStand(r);
     r.label.removeFromParent();
     r.mic.removeFromParent();
     this.remotes.delete(id);
@@ -1127,11 +1230,6 @@ export class Engine {
     this.updateAudio();
     this.render();
 
-    this.netTimer += dt;
-    if (this.net.role && !this.demo && this.netTimer >= 0.05) {
-      this.netTimer = 0;
-      this.net.sendState(this.snapshot());
-    }
     this.hudTimer += dt;
     if (this.hudTimer >= 0.05) {
       this.hudTimer = 0;
@@ -1213,7 +1311,7 @@ export class Engine {
     const out: { b: Box; vx: number; vz: number }[] = [];
     this.remotes.forEach((r) => {
       const s = r.cur;
-      if (!s) return;
+      if (!s || !r.live) return;
       const vx = -Math.sin(s[3]) * s[8];
       const vz = -Math.cos(s[3]) * s[8];
       for (const b of carParts(s[0], s[2], s[3], s[1])) out.push({ b, vx, vz });
@@ -1469,8 +1567,27 @@ export class Engine {
       });
       r.cur = s;
       const car = r.visual;
-      r.label.visible = true;
-      r.label.position.set(s[0], s[1] + 2.1, s[2]);
+      // the name tag keeps a readable size at any distance
+      const far = clamp(Math.hypot(s[0] - this.camera.position.x, s[2] - this.camera.position.z) / 11, 1, 9);
+      r.label.scale.set(2.2 * far, 0.46 * far, 1);
+      r.label.position.set(s[0], s[1] + 2.1 + (far - 1) * 0.25, s[2]);
+      if (r.stand) {
+        r.stand.position.set(s[0], s[1], s[2]);
+        r.stand.rotation.set(0, s[3], 0);
+        if (car) {
+          r.fade -= this.frameDt / 0.6;
+          if (r.fade <= 0) this.dropStand(r);
+          else
+            r.stand.traverse((o) => {
+              const m = o as THREE.Mesh;
+              if (!m.isMesh) return;
+              const mat = m.material as THREE.Material;
+              mat.transparent = true;
+              mat.depthWrite = false;
+              mat.opacity = r.fade;
+            });
+        }
+      }
       r.mic.visible = this.voice.speaking(r.info.id) || !!(s[12] & FLAG.talk);
       r.mic.position.set(s[0], s[1] + 2.65, s[2]);
       if (!car) return;
@@ -1846,6 +1963,25 @@ export class Engine {
     }
   }
 
+  private friendMarks(): Friend[] {
+    const out: Friend[] = [];
+    const v = new THREE.Vector3();
+    this.camera.updateMatrixWorld();
+    this.remotes.forEach((r) => {
+      const s = r.cur;
+      if (!s) return;
+      // direction in view space: +x right, +y up, -z ahead
+      v.set(s[0], s[1] + 1, s[2]).applyMatrix4(this.camera.matrixWorldInverse);
+      const behind = v.z > 0;
+      const angle = Math.atan2(v.x, behind ? -Math.abs(v.z) : v.y);
+      v.applyMatrix4(this.camera.projectionMatrix);
+      const onScreen = !behind && Math.abs(v.x) < 0.95 && Math.abs(v.y) < 0.95;
+      const stat = this.net.stats.get(r.info.id);
+      out.push({ id: r.info.id, name: r.info.name, x: s[0], z: s[2], onScreen, angle, dist: Math.hypot(s[0] - this.v.x, s[2] - this.v.z), packets: stat?.count ?? 0, via: stat?.via ?? "" });
+    });
+    return out;
+  }
+
   private emit() {
     const v = this.v;
     const manual = this.settings.transmission === "manual";
@@ -1880,7 +2016,7 @@ export class Engine {
       demo: this.demo,
       pending: this.pendingMap,
       pos: { x: v.x, z: v.z, h: v.h },
-      friends: [...this.remotes.values()].filter((r) => r.cur).map((r) => ({ x: r.cur![0], z: r.cur![2], name: r.info.name })),
+      friends: this.friendMarks(),
       traffic: this.traffic.positions(),
     };
     this.listeners.forEach((l) => l(hud));
@@ -1891,6 +2027,7 @@ export class Engine {
     cancelAnimationFrame(this.raf);
     this.unsub();
     this.cleanup.forEach((f) => f());
+    clearInterval(this.stateTimer);
     this.net.dispose();
     this.voice.dispose();
     this.audio.dispose();

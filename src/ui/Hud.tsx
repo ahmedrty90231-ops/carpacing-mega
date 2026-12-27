@@ -227,6 +227,7 @@ export default function Hud({ hud, engine, settings, onMenu }: { hud: HudData; e
         {/* top bar */}
         <div className="absolute top-1 left-1.5">
           <MiniMap hud={hud} size={mapSize} onOpen={() => setMapOpen(true)} />
+          <FriendArrows friends={hud.friends} />
         </div>
         <div className="absolute top-1 right-1.5 flex flex-wrap items-start justify-between gap-1" style={{ left: mapSize + 14 }}>
           <div className="glass flex gap-1 rounded-xl p-1">
@@ -290,6 +291,15 @@ export default function Hud({ hud, engine, settings, onMenu }: { hud: HudData; e
         {/* left column: chat and mission */}
         <div className="absolute left-2 flex flex-col gap-1.5" style={{ top: mapSize + 10 }}>
           {hud.room.role && <Chat hud={hud} engine={engine} />}
+          {hud.room.role && hud.friends.length > 0 && (
+            <div className="pointer-events-auto flex flex-col items-end gap-1">
+              {hud.friends.map((f) => (
+                <button key={f.id} data-friend={f.id} className="btn min-h-7 px-2 text-[11px]" onClick={() => engine.goToFriend(f.id)}>
+                  К другу: {f.name} · {Math.round(f.dist)} м
+                </button>
+              ))}
+            </div>
+          )}
           {hud.room.role && <VoicePanel hud={hud} engine={engine} />}
           {hud.room.role && (
             <div className="glass w-max rounded-lg px-2 py-0.5 text-[10px]">
@@ -419,6 +429,27 @@ export default function Hud({ hud, engine, settings, onMenu }: { hud: HudData; e
           </div>
         )}
       </div>
+    </div>
+  );
+}
+
+/** Arrows on the screen edge towards players who are out of view. */
+function FriendArrows({ friends }: { friends: HudData["friends"] }) {
+  return (
+    <div className="pointer-events-none fixed inset-0 z-10">
+      {friends
+        .filter((f) => !f.onScreen)
+        .map((f) => {
+          const x = Math.sin(f.angle);
+          const y = -Math.cos(f.angle);
+          const k = 1 / Math.max(Math.abs(x), Math.abs(y), 1e-3);
+          return (
+            <div key={f.id} data-arrow={f.id} className="absolute flex -translate-x-1/2 -translate-y-1/2 flex-col items-center" style={{ left: `${50 + x * k * 43}%`, top: `${50 + y * k * 38}%` }}>
+              <span className="text-3xl leading-none drop-shadow-lg" style={{ color: "#12b5e5", transform: `rotate(${f.angle}rad)` }}>▲</span>
+              <span className="rounded bg-black/65 px-1.5 text-[11px] font-bold text-white">{f.name} · {Math.round(f.dist)} м</span>
+            </div>
+          );
+        })}
     </div>
   );
 }

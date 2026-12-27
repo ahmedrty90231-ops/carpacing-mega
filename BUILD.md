@@ -16,7 +16,8 @@ Vercel: Framework `Vite`, Build Command `npm run build`, Output Directory `dist`
 
 ## Мультиплеер
 
-Сигналинг идёт через публичные MQTT-брокеры по WSS (EMQX, HiveMQ, Mosquitto). Гость сразу
+Сигналинг идёт через публичные MQTT-брокеры по WSS (EMQX, HiveMQ, Mosquitto). Состояние машин
+каждый игрок публикует в `grand-parking/v1/<код>/state` сразу после входа (~13 Гц). Гость сразу
 синхронизируется через MQTT, а WebRTC (данные и голос) поднимается в фоне и перехватывает поток.
 Микрофон работает только по HTTPS или на localhost.
 Свой TURN-сервер (необязательно): скопируйте `.env.example` в `.env`, заполните

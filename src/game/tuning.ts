@@ -3,7 +3,7 @@
 export interface Tune {
   // body and paint
   finish: number; // see FINISHES
-  spoiler: number; // 0..5
+  spoiler: number; // 0..6
   splitter: boolean;
   skirts: boolean;
   diffuser: boolean;
@@ -55,12 +55,12 @@ export const STOCK_TUNE: Tune = {
 };
 
 const RANGES: Partial<Record<keyof Tune, [number, number]>> = {
-  finish: [0, 4], spoiler: [0, 5], tips: [0, 3], rimStyle: [0, 7], rimFinish: [0, 4], rimSize: [0, 21], offset: [-0.03, 0.09], camberR: [0, 12],
+  finish: [0, 4], spoiler: [0, 6], tips: [0, 3], rimStyle: [0, 7], rimFinish: [0, 4], rimSize: [0, 21], offset: [-0.03, 0.09], camberR: [0, 12],
   tint: [0, 0.95], headPower: [0.3, 2], glowMode: [0, 2], stage: [0, 3], angle: [0, 25], brakeBias: [0.45, 0.75], tyre: [0, 2],
 };
 
 export const FINISHES = ["Глянец", "Металлик", "Матовый", "Хамелеон", "Перламутр"];
-export const SPOILERS = ["Нет", "Лип", "Дактейл", "Туринг", "GT-крыло", "Swan neck"];
+export const SPOILERS = ["Нет", "Лип", "Дактейл", "Туринг", "GT swan-neck", "Дрифт-крыло", "Двойной"];
 export const TIPS = ["Сток", "Двойные", "Quad", "Титан"];
 export const RIM_STYLES = ["Сток", "5 спиц", "10 спиц", "Мультиспица", "Турбофан", "Глубокая полка", "Кованые Y", "Спорт 14"];
 export const RIM_FINISHES = ["Литьё", "Хром", "Чёрный мат", "Бронза", "Золото"];
